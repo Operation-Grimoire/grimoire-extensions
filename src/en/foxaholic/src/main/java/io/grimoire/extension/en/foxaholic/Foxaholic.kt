@@ -21,7 +21,7 @@ import java.util.Locale
     name = "Foxaholic",
     lang = Language.EN,
     baseUrl = "https://www.foxaholic.com",
-    versionCode = 17,
+    versionCode = 18,
     novelUpdatesGroups = ["Foxaholic"],
 )
 class Foxaholic : WPNovelsSource() {

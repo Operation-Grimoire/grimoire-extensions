@@ -4,10 +4,13 @@ import io.grimoire.api.model.lang.Language
 import io.grimoire.api.model.novel.Novel
 import io.grimoire.api.model.pref.PrefValue
 import io.grimoire.api.network.CloudflareException
+import io.grimoire.api.network.SourceBrowserCookies
+import io.grimoire.api.network.SourceCookieStore
 import io.grimoire.api.network.SourceHttpPlatform
 import io.grimoire.api.network.SourceNetwork
 import kotlinx.coroutines.runBlocking
 import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.Protocol
 import okhttp3.Request
@@ -22,7 +25,15 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 class ZLibraryTest {
-    private object Network : SourceHttpPlatform {
+    private object Network : SourceHttpPlatform, SourceBrowserCookies {
+        val expired = mutableListOf<Pair<HttpUrl, String>>()
+        override val cookies = object : SourceCookieStore {
+            override fun cookieHeader(url: HttpUrl) = "remix_userid=1; other_session=test"
+            override fun setCookie(url: HttpUrl, header: String) {
+                expired.add(url to header)
+            }
+            override fun flush() = Unit
+        }
         override val cookieJar = CookieJar.NO_COOKIES
         override val userAgent = "test"
         lateinit var serve: (Request) -> Response
@@ -154,7 +165,8 @@ class ZLibraryTest {
             if (url.encodedPath == "/dl/7") reply("bad", type = "application/epub+zip")
             else reply("<a href='/dl/7'>Get</a>")
         }
-        assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertTrue(error.cause?.message.orEmpty().contains("Invalid EPUB"))
     }
 
     @Test
@@ -165,5 +177,108 @@ class ZLibraryTest {
         }
         val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
         assertTrue(error.message!!.contains("Incomplete EPUB"))
+    }
+
+    @Test
+    fun homepageOrDifferentBookStopsAtTheFirstMirror() {
+        for (target in listOf("/", "/book/8/title", "/book/7/title")) {
+            requests.clear()
+            respond {
+                val title = if (target == url.encodedPath) "Z-Library – world's largest e-book library" else "Other"
+                reply("<title>$title</title><h1>Other</h1>").newBuilder()
+                    .request(newBuilder().url(url.resolve(target)!!).build()).build()
+            }
+            val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+            assertTrue(error.message!!.contains("redirected away"))
+            assertEquals(1, requests.size)
+        }
+    }
+
+    @Test
+    fun failedFallbackNeverBecomesActive() {
+        val initial = source.activeHost
+        for (status in listOf(401, 503)) {
+            requests.clear()
+            respond {
+                if (requests.size == 1) reply("<h1>Book with no file</h1>")
+                else reply(if (status == 503) "<title>Checking your browser</title>" else "", status)
+            }
+            val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+            if (status == 503) assertTrue(error is CloudflareException) else assertTrue(error.message!!.contains("Sign in"))
+            assertEquals(2, requests.size)
+            assertEquals(initial, source.activeHost)
+            respond { reply("<h1>Title</h1>") }
+            runBlocking { source.getNovelDetails(novel) }
+            assertEquals("$initial/book/7/title", requests.last().url.toString())
+        }
+    }
+
+    @Test
+    fun scriptedButtonRequiresBrowserUnlessDirectLinkExists() {
+        val button = """<a class="addDownloadedBook" href="/dl/placeholder">Download</a>
+            <script>document.querySelector('.addDownloadedBook')</script>"""
+        respond { reply(button) }
+        val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertTrue(error.message!!.contains("requires the website"))
+        assertEquals(1, requests.size)
+        respond {
+            when (url.encodedPath) {
+                "/book/7/title" -> reply(button + "<a download href='/dl/7'>EPUB</a>")
+                "/dl/7" -> reply("""<meta http-equiv="refresh" content="0; url='/file.epub'">""")
+                "/file.epub" -> file()
+                else -> error("Unexpected download path")
+            }
+        }
+        assertArrayEquals(archive, runBlocking { source.getEpub(novel) })
+        assertEquals(4, requests.size)
+    }
+
+    @Test
+    fun noContentAndNonEpubAreTerminal() {
+        respond {
+            if (url.encodedPath == "/dl/7") reply("", 204)
+            else reply("<a href='/dl/7'>Get</a>")
+        }
+        val refused = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertTrue(refused.message!!.contains("HTTP 204"))
+        assertEquals(2, requests.size)
+        requests.clear()
+        respond { reply("<div class='property_file'><span class='property_value'>PDF</span></div>") }
+        val unavailable = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertTrue(unavailable.message!!.contains("EPUB unavailable"))
+        assertEquals(1, requests.size)
+    }
+
+    @Test
+    fun downloadChainsStopOnRepeatOrAfterFourHopsPerMirror() {
+        for (loop in listOf(true, false)) {
+            requests.clear()
+            respond {
+                val number = if (loop) 1 else requests.size
+                reply("<a href='/dl/$number'>Next</a>")
+            }
+            val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+            val reason = if (loop) "Repeated Z-Library download link" else "Too many Z-Library download redirects"
+            assertTrue(error.message!!.contains(reason))
+            assertEquals(source.hosts.size * (if (loop) 2 else 5), requests.size)
+        }
+    }
+
+    @Test
+    fun logoutClearsDedicatedSessionsAndLimitsCustomCookieScope() = runBlocking {
+        Network.expired.clear()
+        assertNull(source.loginSuccessUrl)
+        source.logout()
+        assertTrue(Network.expired.any { it.second.startsWith("other_session=;") })
+        Network.expired.clear()
+        source.setActiveHost("https://sub.mirror.test")
+        source.logout()
+        assertTrue(Network.expired.isNotEmpty())
+        for ((url, header) in Network.expired) {
+            assertEquals("sub.mirror.test", url.host)
+            assertTrue(header.startsWith("remix_userid=;"))
+            assertTrue("Max-Age=0" in header)
+            assertFalse("Domain=.mirror.test" in header || "Domain=mirror.test" in header)
+        }
     }
 }

@@ -145,7 +145,8 @@ class LibGenTest {
             if (url.encodedPath == "/ads.php") reply("<a href='/get.php'>GET</a>")
             else reply("broken", type = "application/octet-stream")
         }
-        assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertTrue(error.cause?.message.orEmpty().contains("Invalid EPUB"))
     }
 
     @Test
@@ -165,5 +166,19 @@ class LibGenTest {
         for (page in 1..3) source.searchNovels("Book", page, emptyList())
         assertEquals(listOf(null, null, "2"), requests.map { it.url.queryParameter("page") })
         assertEquals(listOf("eng", "fre", "eng"), requests.map { it.url.queryParameter("req")!!.substringAfter("lang:") })
+    }
+
+    @Test
+    fun unrecognizedPageRotatesButPdfOnlyResultsDoNot() = runBlocking {
+        fun table(format: String) = """<table><tr><td><a href="edition.php?id=7">Book</a></td>
+            <td>$format</td><td><a href="ads.php?md5=$md5">GET</a></td></tr></table>"""
+        respond { reply(if (requests.size == 1) "<html><body>Maintenance</body></html>" else table("epub")) }
+        assertEquals(path, source.searchNovels("Book", 1, emptyList()).single().url)
+        assertEquals(2, requests.size)
+        assertNotEquals(requests.first().url.host, requests.last().url.host)
+        requests.clear()
+        respond { reply(table("pdf")) }
+        assertTrue(source.searchNovels("Book", 1, emptyList()).isEmpty())
+        assertEquals(1, requests.size)
     }
 }

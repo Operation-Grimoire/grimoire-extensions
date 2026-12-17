@@ -60,31 +60,19 @@ class ZLibrary :
     }
 
     override suspend fun logout(): Unit = withContext(Dispatchers.IO) {
-        val host = baseUrl.toHttpUrlOrNull()?.host
-        val scopes = buildList {
-            add(baseUrl)
-            host?.let { add("https://$it"); add("https://www.$it") }
-        }.distinct()
-        // Domain attributes to expire against. Z-Library's auth cookies are
-        // domain cookies (Domain=.z-library.im); a host-only expiry cookie does
-        // NOT override a domain cookie, so each name must also be expired with
-        // the matching Domain or the login survives logout.
-        val domains = buildList {
-            host?.let {
-                add(it); add(".$it")
-                val parts = it.split('.')
-                if (parts.size > 2) {
-                    val parent = parts.drop(1).joinToString(".")
-                    add(parent); add(".$parent")
-                }
-            }
-        }.distinct()
-        // Only clear Z-Library cookies on a user-provided origin.
-        val names = SourceCookies.header(baseUrl)
-            .split(';').map { it.substringBefore('=').trim() }.filter { it.startsWith("remix_") }
+        val origin = baseUrl
+        val host = origin.toHttpUrlOrNull()?.host ?: return@withContext
+        // The built-in sites are dedicated to Z-Library. A custom origin may
+        // share cookies with unrelated services, so limit expiry there.
+        val dedicated = origin in DEFAULT_MIRRORS
+        val scopes = if (dedicated) listOf(origin, "https://www.$host") else listOf(origin)
+        val names = SourceCookies.header(origin).split(';').map { it.substringBefore('=').trim() }
+            .filter { it.isNotEmpty() && (dedicated || it.startsWith("remix_")) }
         for (name in names) for (scope in scopes) {
             SourceCookies.set(scope, "$name=; $COOKIE_EXPIRY")
-            for (domain in domains) SourceCookies.set(scope, "$name=; Domain=$domain; $COOKIE_EXPIRY")
+            for (domain in listOf(host, ".$host")) {
+                SourceCookies.set(scope, "$name=; Domain=$domain; $COOKIE_EXPIRY")
+            }
         }
         SourceCookies.flush()
     }
@@ -276,13 +264,22 @@ class ZLibrary :
     }
 
     // Only follow explicit download links. Do not reconstruct scripted tokens.
-    private fun downloadLink(doc: Document): String? =
-        doc.select("a.addDownloadedBook, a[href*=/dl/], a[download], a[href$=.epub], [data-download-url]")
-            .firstNotNullOfOrNull { link ->
-                if (link.hasClass("reader-link")) return@firstNotNullOfOrNull null
-                val raw = link.attr("data-download-url").ifBlank { link.attr("href") }
-                resolve(doc.baseUri(), raw)?.takeUnless { "/read/" in it || "reader." in it }
+    private fun downloadLink(doc: Document): String? {
+        val candidates = doc.select("[data-download-url], a[download], a[href$=.epub], a[href*=/dl/], a.addDownloadedBook")
+        val scripted = doc.select("script").any { "addDownloadedBook" in it.data() }
+        // On scripted pages the button href can be a placeholder that returns 204.
+        // Prefer a separate direct link, retaining the button for older static pages.
+        return candidates.sortedBy { it.hasClass("addDownloadedBook") }.firstNotNullOfOrNull { link ->
+            if (link.hasClass("reader-link")) return@firstNotNullOfOrNull null
+            val raw = link.attr("data-download-url").ifBlank {
+                if (link.hasClass("addDownloadedBook") && (scripted || link.hasAttr("onclick"))) {
+                    return@firstNotNullOfOrNull null
+                }
+                link.attr("href")
             }
+            resolve(doc.baseUri(), raw)?.takeUnless { "/read/" in it || "reader." in it }
+        }
+    }
 
     private fun refreshLink(doc: Document): String? {
         val content = doc.selectFirst("meta[http-equiv=refresh]")?.attr("content") ?: return null
@@ -299,11 +296,15 @@ class ZLibrary :
         val visited = mutableSetOf<String>()
         repeat(4) { hop ->
             val url = downloadLink(doc) ?: (if (hop > 0) refreshLink(doc) else null)
-                ?: throw IOException("No EPUB link. Sign in or choose an EPUB edition.")
+                ?: if (doc.selectFirst("a.addDownloadedBook") != null) {
+                    throw ActionRequired("This download requires the website. Open the book in a browser.")
+                } else {
+                    throw IOException("No EPUB link. Sign in or choose an EPUB edition.")
+                }
             if (!visited.add(url)) throw IOException("Repeated Z-Library download link.")
             fetch(url, doc.baseUri()).use { response ->
                 if (response.code == 204) throw ActionRequired(
-                    "No file returned. Check your login and daily download limit in the source browser.",
+                    "No file returned (HTTP 204). Open the book in a browser to check download availability.",
                 )
                 if (!response.header("Content-Type").orEmpty().contains("html", true) &&
                     !response.peekBody(128).string().trimStart().startsWith("<")

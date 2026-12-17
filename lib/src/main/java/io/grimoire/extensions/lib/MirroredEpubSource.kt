@@ -84,10 +84,8 @@ abstract class MirroredEpubSource(private val defaults: List<String>) :
                 remember(start, host)
                 return@withContext result
             } catch (e: IOException) {
-                if (e is CloudflareException || e is ActionRequired) {
-                    remember(start, host)
-                    throw e
-                }
+                // A challenged fallback must not displace the last working origin.
+                if (e is CloudflareException || e is ActionRequired) throw e
                 last = e
             }
         }

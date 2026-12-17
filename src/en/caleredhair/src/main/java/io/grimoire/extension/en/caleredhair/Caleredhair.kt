@@ -13,7 +13,7 @@ import io.grimoire.extensions.lib.theme.PatreonSource
     name = "Cale",
     lang = Language.EN,
     baseUrl = "https://www.patreon.com",
-    versionCode = 6,
+    versionCode = 7,
     novelUpdatesGroups = ["Cale Red Hair"],
 )
 class Caleredhair : PatreonSource() {

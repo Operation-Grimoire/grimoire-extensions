@@ -330,4 +330,23 @@ class ZLibraryTest {
         assertTrue(outage.message!!.contains("mirrors unavailable. Check Source Settings. HTTP 502"))
         assertEquals(source.hosts.size, requests.size)
     }
+
+    @Test
+    fun missingShelfFailsValidationAndRetriesPopularAcrossMirrors() {
+        respond { reply("<html><body>Home</body></html>") }
+        assertFalse(runBlocking { source.validateConfiguration() }.success)
+        assertEquals(1, requests.size)
+        requests.clear()
+        val error = assertThrows(IOException::class.java) { runBlocking { source.getPopularNovels(1) } }
+        assertEquals("No Z-Library shelf found.", error.message)
+        assertEquals(source.hosts.map { "$it/" }, requests.map { it.url.toString() })
+    }
+
+    @Test
+    fun epubCardsWithUnusableBookLinksDoNotCountAsEmptyResults() {
+        respond { reply("""<z-bookcard extension="epub" href="/reader/7" title="Title"></z-bookcard>""") }
+        val error = assertThrows(IOException::class.java) { runBlocking { source.searchNovels("Title", 1, emptyList()) } }
+        assertEquals("Missing Z-Library book links.", error.message)
+        assertEquals(source.hosts.map { "$it/" }, requests.map { it.url.resolve("/").toString() })
+    }
 }

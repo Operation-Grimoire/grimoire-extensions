@@ -146,7 +146,7 @@ class LibGenTest {
             else reply("broken", type = "application/octet-stream")
         }
         val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
-        assertTrue(error.cause?.message.orEmpty().contains("Invalid EPUB"))
+        assertEquals("Invalid EPUB. The mirror did not return a ZIP file.", error.message)
     }
 
     @Test

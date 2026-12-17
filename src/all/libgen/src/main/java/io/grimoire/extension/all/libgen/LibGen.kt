@@ -8,7 +8,6 @@ import io.grimoire.api.source.SourceInfo
 import io.grimoire.api.source.feature.MultiLanguageSource
 import io.grimoire.api.source.feature.SearchSource
 import io.grimoire.extensions.lib.MirroredEpubSource
-import java.io.IOException
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -130,7 +129,7 @@ class LibGen :
         if (doc.select("a[href*=curtab=f] .badge").any { it.text() == "0" } ||
             doc.text().contains("no results", true) || (!sawEpub && doc.selectFirst("a[href*=edition.php]") != null)
         ) return emptyList()
-        throw IOException("Unrecognized LibGen search page.")
+        throw ContentFailure("Unrecognized LibGen search page.")
     }
 
     private fun filterLanguages(novels: List<Novel>): List<Novel> =
@@ -165,7 +164,7 @@ class LibGen :
                 !row.text().contains(Regex("""(?i)extension:\s*epub\b"""))
             ) null
             else row.select("a[href*=md5]").firstNotNullOfOrNull { hashFromUrl(it.absUrl("href")) }
-        } ?: throw IOException("EPUB unavailable for this edition.")
+        } ?: throw ContentFailure("EPUB unavailable for this edition.")
         novelDetailsParse(doc, "$path&md5=$md5")
     }
 
@@ -182,7 +181,7 @@ class LibGen :
         val title = field("title")
             ?: doc.selectFirst("[itemprop=name], h1.book-title")?.text()?.ifBlank { null }
             ?: doc.title().takeIf { it.startsWith("LG+:") }?.removePrefix("LG+:")?.substringBefore("{")?.trim()
-            ?: throw IOException("Unrecognized LibGen edition page.")
+            ?: throw ContentFailure("Unrecognized LibGen edition page.")
         val description = listOfNotNull(
             field("publisher")?.let { "Publisher: $it" },
             field("year")?.let { "Year: $it" },
@@ -213,7 +212,7 @@ class LibGen :
         val target = gateway.select("a[href*=get.php], a[download], [data-download-url]")
             .firstNotNullOfOrNull { link ->
                 resolve(gateway.baseUri(), link.attr("data-download-url").ifBlank { link.attr("href") })
-            } ?: throw IOException("No EPUB link on the LibGen download page.")
+            } ?: throw ContentFailure("No EPUB link on the LibGen download page.")
         fetch(target, gateway.baseUri()).use { epub(it) }
     }
 

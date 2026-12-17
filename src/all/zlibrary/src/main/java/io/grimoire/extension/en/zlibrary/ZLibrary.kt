@@ -12,7 +12,6 @@ import io.grimoire.api.source.feature.SearchSource
 import io.grimoire.api.source.feature.WebViewLoginSource
 import io.grimoire.api.util.richDescription
 import io.grimoire.extensions.lib.MirroredEpubSource
-import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -121,7 +120,7 @@ class ZLibrary :
                 doc.text().contains("no results", true) || doc.text().contains("nothing found", true)
             ) return emptyList()
             checkAccess(doc)
-            throw IOException("Unrecognized Z-Library search page.")
+            throw ContentFailure("Unrecognized Z-Library search page.")
         }
         var sawEpub = false
         val novels = cards.mapNotNull { card ->
@@ -149,7 +148,7 @@ class ZLibrary :
                 status = NovelStatus.COMPLETED,
             )
         }.distinctBy { it.url }
-        if (sawEpub && novels.isEmpty()) throw IOException("Missing Z-Library book links.")
+        if (sawEpub && novels.isEmpty()) throw ContentFailure("Missing Z-Library book links.")
         return novels.filter { enabledLanguages.isEmpty() || it.language == Language.UNKNOWN || it.language in enabledLanguages }
     }
 
@@ -188,7 +187,7 @@ class ZLibrary :
             )
         }.distinctBy { it.url }.ifEmpty {
             checkAccess(doc)
-            throw IOException("No Z-Library shelf found.")
+            throw ContentFailure("No Z-Library shelf found.")
         }
     }
 
@@ -215,7 +214,7 @@ class ZLibrary :
         val title = doc.selectFirst("h1[itemprop=name], h1")?.text()?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: ogTitle.substringBefore(" | ").trim().takeIf { it.isNotEmpty() }
-            ?: throw IOException("Missing Z-Library book title.")
+            ?: throw ContentFailure("Missing Z-Library book title.")
         val description = doc.selectFirst("#bookDescriptionBox, [itemprop=description]")
             ?.richDescription()?.takeIf { it.isNotBlank() }
             ?: meta("description")
@@ -299,9 +298,9 @@ class ZLibrary :
                 ?: if (doc.selectFirst("a.addDownloadedBook") != null) {
                     throw ActionRequired("This download requires the website. Open the book in a browser.")
                 } else {
-                    throw IOException("No EPUB link. Sign in or choose an EPUB edition.")
+                    throw ContentFailure("No EPUB link. Sign in or choose an EPUB edition.")
                 }
-            if (!visited.add(url)) throw IOException("Repeated Z-Library download link.")
+            if (!visited.add(url)) throw ContentFailure("Repeated Z-Library download link.")
             fetch(url, doc.baseUri()).use { response ->
                 if (response.code == 204) throw ActionRequired(
                     "No file returned (HTTP 204). Open the book in a browser to check download availability.",
@@ -313,7 +312,7 @@ class ZLibrary :
                 checkAccess(doc)
             }
         }
-        throw IOException("Too many Z-Library download redirects.")
+        throw ContentFailure("Too many Z-Library download redirects.")
     }
 
     // Map a Z-Library language name (e.g. "English") to a [Language] by its

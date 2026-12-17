@@ -166,7 +166,7 @@ class ZLibraryTest {
             else reply("<a href='/dl/7'>Get</a>")
         }
         val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
-        assertTrue(error.cause?.message.orEmpty().contains("Invalid EPUB"))
+        assertEquals("Invalid EPUB. The mirror did not return a ZIP file.", error.message)
     }
 
     @Test
@@ -280,5 +280,54 @@ class ZLibraryTest {
             assertTrue("Max-Age=0" in header)
             assertFalse("Domain=.mirror.test" in header || "Domain=mirror.test" in header)
         }
+    }
+
+    @Test
+    fun emptySearchStopsButMaintenanceRotates() = runBlocking {
+        for (empty in listOf("<p>No results</p>", "<div class='no-results'></div>", "<p>Nothing found</p>")) {
+            requests.clear()
+            respond { reply(empty) }
+            assertTrue(source.searchNovels("unknown", 1, emptyList()).isEmpty())
+            assertEquals(1, requests.size)
+        }
+        requests.clear()
+        respond {
+            if (requests.size == 1) reply("<html><body>Maintenance</body></html>")
+            else reply("""<z-bookcard href="/book/7/title" extension="epub" title="Title"></z-bookcard>""")
+        }
+        assertEquals("/book/7/title", source.searchNovels("Title", 1, emptyList()).single().url)
+        assertEquals(2, requests.size)
+        assertNotEquals(requests.first().url.host, requests.last().url.host)
+    }
+
+    @Test
+    fun loginRedirectAndRateLimitStopRotation() {
+        respond { reply("").newBuilder().request(newBuilder().url(url.resolve("/login")!!).build()).build() }
+        val login = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+        assertTrue(login.message!!.contains("Sign in"))
+        assertEquals(1, requests.size)
+        requests.clear()
+        respond {
+            if (url.encodedPath == "/dl/7") reply("", 429)
+            else reply("<a href='/dl/7'>Get</a>")
+        }
+        val limit = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertTrue(limit.message!!.contains("rate limit"))
+        assertEquals(2, requests.size)
+    }
+
+    @Test
+    fun contentErrorSurvivesLaterOutagesAndOnlyTransportFailuresSuggestSettings() {
+        respond {
+            if (requests.size == 1) reply("<h1>Book</h1>") else throw UnknownHostException()
+        }
+        val missing = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertEquals("No EPUB link. Sign in or choose an EPUB edition.", missing.message)
+        assertEquals(source.hosts.size, requests.size)
+        requests.clear()
+        respond { reply("Unavailable", 502) }
+        val outage = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertTrue(outage.message!!.contains("mirrors unavailable. Check Source Settings. HTTP 502"))
+        assertEquals(source.hosts.size, requests.size)
     }
 }

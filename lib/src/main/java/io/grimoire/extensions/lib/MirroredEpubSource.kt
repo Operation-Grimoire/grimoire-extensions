@@ -73,10 +73,12 @@ abstract class MirroredEpubSource(private val defaults: List<String>) :
     }
 
     protected class ActionRequired(message: String) : IOException(message)
+    protected class ContentFailure(message: String) : IOException(message)
 
     protected suspend fun <T> onMirror(operation: (String) -> T): T = withContext(Dispatchers.IO) {
         val start = route
         var last: IOException? = null
+        var contentFailure: ContentFailure? = null
         for (host in (listOfNotNull(start.active, start.preferred) + defaults).distinct()) {
             ensureActive()
             try {
@@ -86,9 +88,12 @@ abstract class MirroredEpubSource(private val defaults: List<String>) :
             } catch (e: IOException) {
                 // A challenged fallback must not displace the last working origin.
                 if (e is CloudflareException || e is ActionRequired) throw e
+                if (e is ContentFailure && contentFailure == null) contentFailure = e
                 last = e
             }
         }
+        // A reachable mirror gave a more specific diagnosis than a later network outage.
+        contentFailure?.let { throw it }
         throw IOException("$name mirrors unavailable. Check Source Settings. ${last?.message}", last)
     }
 
@@ -144,7 +149,7 @@ abstract class MirroredEpubSource(private val defaults: List<String>) :
         val type = response.header("Content-Type").orEmpty().lowercase()
         if ("html" in type || "json" in type || "pdf" in type ||
             response.peekBody(4).string() != "PK\u0003\u0004"
-        ) throw IOException("Invalid EPUB. The mirror did not return a ZIP file.")
+        ) throw ContentFailure("Invalid EPUB. The mirror did not return a ZIP file.")
 
         // A truncated response can still have a correct local header. Look for
         // the end-of-central-directory record before handing bytes to the host.
@@ -155,7 +160,7 @@ abstract class MirroredEpubSource(private val defaults: List<String>) :
                 bytes[i + 2] == 5.toByte() && bytes[i + 3] == 6.toByte() &&
                 i + (bytes[i + 20].toInt() and 255) + ((bytes[i + 21].toInt() and 255) shl 8) == last
         }
-        if (!complete) throw IOException("Incomplete EPUB download. Try again.")
+        if (!complete) throw ContentFailure("Incomplete EPUB download. Try again.")
         return bytes
     }
 }

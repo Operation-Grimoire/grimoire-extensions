@@ -126,7 +126,10 @@ abstract class MirroredEpubSource(private val defaults: List<String>) :
                     sample.contains("checking your browser") || sample.contains("<title>just a moment") ||
                     sample.contains("cf-chl-") || sample.contains("<title>captcha") ||
                     sample.contains("cf-turnstile") || sample.contains("<center>diamwall") ->
-                    throw CloudflareException(url, "Browser check required. Open $name in the source browser.")
+                    throw CloudflareException(
+                        response.request.url.toString(),
+                        "Browser check required. Open $name in the source browser.",
+                    )
                 response.code == 401 || path.trim('/') == "login" ->
                     throw ActionRequired("Sign in to $name in the source browser.")
                 response.code == 429 -> throw ActionRequired("$name rate limit reached. Try again later.")

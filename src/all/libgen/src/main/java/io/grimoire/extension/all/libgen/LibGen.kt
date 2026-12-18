@@ -16,7 +16,7 @@ import org.jsoup.nodes.Document
     name = "Library Genesis",
     lang = Language.MULTI,
     baseUrl = "https://libgen.la",
-    versionCode = 10,
+    versionCode = 11,
 )
 class LibGen :
     MirroredEpubSource(DEFAULT_MIRRORS),

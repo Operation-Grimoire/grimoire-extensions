@@ -195,18 +195,64 @@ class ZLibraryTest {
         assertTrue(error.message!!.contains("Incomplete EPUB"))
     }
 
+    private fun Request.redirectedTo(target: String, body: String) =
+        reply(body).newBuilder().request(newBuilder().url(url.resolve(target)!!).build()).build()
+
     @Test
-    fun homepageOrDifferentBookStopsAtTheFirstMirror() {
-        for (target in listOf("/", "/book/8/title", "/book/7/title")) {
+    fun homepageOrParkedMirrorFailsOverToAWorkingMirror() = runBlocking {
+        val home = "<title>Z-Library – world's largest e-book library</title><h1>Other</h1>"
+        for (first in listOf<Request.() -> Response>(
+            { redirectedTo("/", "<h1>Welcome</h1>") },
+            { redirectedTo("https://ww38.parked.test/", "<h1>Parked</h1>") },
+            { reply(home) },
+        )) {
+            val start = ZLibrary()
             requests.clear()
-            respond {
-                val title = if (target == url.encodedPath) "Z-Library – world's largest e-book library" else "Other"
-                reply("<title>$title</title><h1>Other</h1>").newBuilder()
-                    .request(newBuilder().url(url.resolve(target)!!).build()).build()
-            }
-            val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
-            assertTrue(error.message!!.contains("redirected away"))
+            respond { if (requests.size == 1) first() else reply("<h1>Title</h1>") }
+            assertEquals("Title", start.getNovelDetails(novel).title)
+            assertEquals(2, requests.size)
+            assertEquals(requests.last().url.resolve("/").toString().trimEnd('/'), start.activeHost)
+        }
+    }
+
+    @Test
+    fun everyMirrorRedirectingAwayReportsSignInOrMirrorHint() {
+        respond { redirectedTo("/", "<h1>Welcome</h1>") }
+        val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertTrue(error.message!!.startsWith("Book redirected away from "))
+        assertTrue(error.message!!.contains("Sign in to Z-Library in the source browser"))
+        assertEquals(source.hosts.size, requests.size)
+    }
+
+    @Test
+    fun canonicalEditionAndOtherMirrorBookPagesAreAccepted() = runBlocking {
+        for (target in listOf("/book/8/def/canonical.html", "https://other-mirror.test/book/7/abc/title.html")) {
+            requests.clear()
+            respond { redirectedTo(target, "<h1>Title</h1>") }
+            val details = source.getNovelDetails(novel)
+            assertEquals("Title", details.title)
+            assertEquals("/book/7/title", details.url)
             assertEquals(1, requests.size)
+        }
+    }
+
+    @Test
+    fun singleLoginRedirectStopsRotation() {
+        respond { redirectedTo("https://singlelogin.test/?from=mirror", "<h1>Sign in</h1>") }
+        val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+        assertEquals("Sign in to Z-Library using the source browser.", error.message)
+        assertEquals(1, requests.size)
+    }
+
+    @Test
+    fun legacyBookKeysAreRequestedOnTheActiveMirror() = runBlocking {
+        respond { reply("<h1>Title</h1>") }
+        for (key in listOf("https://z-library.old/book/7/abc/title.html?dsource=recommend", "/book/7", "book/7/abc")) {
+            requests.clear()
+            assertEquals("Title", source.getNovelDetails(novel.copy(url = key)).title)
+            val path = requests.single().url.encodedPath
+            assertTrue(path.startsWith("/book/7"), path)
+            assertEquals(source.activeHost, requests.single().url.resolve("/").toString().trimEnd('/'))
         }
     }
 

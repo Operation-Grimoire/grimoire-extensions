@@ -22,7 +22,7 @@ import org.jsoup.nodes.Document
     name = "Z-Library",
     lang = Language.MULTI,
     baseUrl = "https://z-lib.gd",
-    versionCode = 37,
+    versionCode = 38,
 )
 class ZLibrary :
     MirroredEpubSource(DEFAULT_MIRRORS),
@@ -195,9 +195,18 @@ class ZLibrary :
         val path = bookPath(host, novel.url) ?: throw ActionRequired("Invalid Z-Library book URL.")
         val doc = page("$host$path")
         checkAccess(doc)
-        if (bookPath(host, doc.baseUri())?.split('/')?.getOrNull(2) != path.split('/')[2] ||
-            doc.title().contains("largest e-book library", true)) {
-            throw ActionRequired("Book redirected away. Open Z-Library in the source browser and sign in.")
+        val final = doc.baseUri().toHttpUrlOrNull()
+        if (final != null && (final.host.startsWith("singlelogin.") ||
+                final.pathSegments.firstOrNull().orEmpty().startsWith("login"))
+        ) throw ActionRequired("Sign in to Z-Library using the source browser.")
+        // Any book page is accepted, including another host or a canonical edition
+        // with a different ID. Anything else (the homepage, a parked or dead mirror)
+        // is retried on the next mirror; the message is reported if all of them do so.
+        if (bookPath(host, doc.baseUri()) == null || doc.title().contains("largest e-book library", true)) {
+            throw ContentFailure(
+                "Book redirected away from ${final?.host ?: host}. " +
+                    "Sign in to Z-Library in the source browser or set a working mirror in Source Settings.",
+            )
         }
         return doc
     }

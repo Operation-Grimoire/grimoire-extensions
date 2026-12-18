@@ -88,6 +88,22 @@ class ZLibraryTest {
         assertEquals(1, requests.size)
     }
 
+    @Test
+    fun browserCheckAfterRedirectReportsFinalUrl() {
+        source.setActiveHost("https://mirror-a.test")
+        val finalUrl = "https://mirror-b.test/search?q=a"
+        respond {
+            newBuilder().url(finalUrl).build().reply("", 403).newBuilder()
+                .header("cf-mitigated", "challenge").build()
+        }
+
+        val error = assertThrows(CloudflareException::class.java) {
+            runBlocking { source.searchNovels("a", 1, emptyList()) }
+        }
+        assertEquals("mirror-a.test", requests.single().url.host)
+        assertEquals(finalUrl, error.url)
+    }
+
     private val novel = Novel("https://old.test/book/7/title", "Title", Language.EN)
 
     @Test

@@ -8,7 +8,7 @@ import io.grimoire.extensions.lib.theme.NovelFullThemeSource
     name = "NovelFull",
     lang = Language.EN,
     baseUrl = "https://novelfull.com",
-    versionCode = 14,
+    versionCode = 15,
 )
 class NovelFull : NovelFullThemeSource() {
     override val name = "NovelFull"

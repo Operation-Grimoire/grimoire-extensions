@@ -22,7 +22,7 @@ import org.jsoup.nodes.Document
     name = "Z-Library",
     lang = Language.MULTI,
     baseUrl = "https://z-lib.gd",
-    versionCode = 36,
+    versionCode = 37,
 )
 class ZLibrary :
     MirroredEpubSource(DEFAULT_MIRRORS),

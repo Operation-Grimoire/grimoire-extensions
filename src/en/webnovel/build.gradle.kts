@@ -10,8 +10,8 @@ android {
         applicationId = "io.grimoire.extension.en.webnovel"
         minSdk = 26
         targetSdk = 36
-        versionCode = 32
-        versionName = "1.0.31"
+        versionCode = 33
+        versionName = "1.0.32"
     }
 
     compileOptions {
@@ -24,8 +24,20 @@ android {
             isMinifyEnabled = false
         }
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
     implementation(project(":lib"))
+    testImplementation(libs.junit.jupiter)
+    // The Android org.json stub returns defaults; tests need the real parser.
+    testImplementation(libs.org.json)
+    testRuntimeOnly(libs.junit.platform.launcher)
+}
+
+tasks.withType<Test>().configureEach {
+    useJUnitPlatform()
 }

@@ -41,8 +41,13 @@ import java.net.URLEncoder
  * Webnovel.com (Qidian International) source.
  *
  * Book, catalog and chapter pages are server-rendered, so they are scraped
- * with Jsoup. Listing pages render their cards client-side, so browsing falls
- * back to the Next.js `__NEXT_DATA__` JSON the site also embeds.
+ * with Jsoup. The site picks their layout from the user agent: phones get a
+ * Next.js page (`__NEXT_DATA__`, `/book/<bookId>/<chapterId>` links), desktop
+ * browsers a plain HTML page (`/book/<slug>_<bookId>/<slug>_<chapterId>` links
+ * and no embedded data). Both must parse.
+ *
+ * Listing pages render their cards client-side, so browsing falls back to the
+ * Next.js `__NEXT_DATA__` JSON the site also embeds.
  *
  * Webnovel gates later chapters behind a paid account, so this implements
  * [WebViewLoginSource]: the host opens [loginUrl] in a WebView (covering the
@@ -54,7 +59,7 @@ import java.net.URLEncoder
     name = "Webnovel",
     lang = Language.EN,
     baseUrl = "https://www.webnovel.com",
-    versionCode = 32,
+    versionCode = 33,
     novelUpdatesGroups = ["Webnovel"],
 )
 class WebNovel :
@@ -584,7 +589,7 @@ class WebNovel :
     // The catalog page embeds the full book record (description, tags, score)
     // in its __NEXT_DATA__, so novel details are sourced from there.
     override suspend fun getNovelDetails(novel: Novel): Novel = withContext(Dispatchers.IO) {
-        novelDetailsParse(execute(chapterListRequest(novel)))
+        novelDetailsParse(executeSuccessful(chapterListRequest(novel)))
     }
 
     private fun novelDetailsParse(response: Response): Novel {
@@ -649,41 +654,46 @@ class WebNovel :
     // --- Chapter list --------------------------------------------------------
 
     override suspend fun getChapterList(novel: Novel): List<Chapter> = withContext(Dispatchers.IO) {
-        chapterListParse(execute(chapterListRequest(novel)))
+        val id = requireBookId(novel)
+        parseChapterList(executeSuccessful(chapterListRequest(novel)).bodyText(), id).ifEmpty {
+            throw IOException("Webnovel: found no chapters on the catalog page of book $id")
+        }
     }
 
     // The book page does not list chapters; the dedicated catalog page does.
-    private fun chapterListRequest(novel: Novel): Request {
-        val id = bookId(novel.url)
-            ?: throw IOException("Webnovel: could not determine the book id")
-        return GET("$baseUrl/book/$id/catalog")
-    }
+    private fun chapterListRequest(novel: Novel): Request =
+        GET("$baseUrl/book/${requireBookId(novel)}/catalog")
 
-    private fun chapterListParse(response: Response): List<Chapter> {
-        val html = response.bodyText()
-        val url = response.request.url.toString()
-        val doc = Jsoup.parse(html, url)
-        val bookId = bookId(url)
-            ?: throw IOException("Webnovel: could not determine the book id")
-        // Publish times are not in the rendered rows; they live in the page's
-        // __NEXT_DATA__, keyed by chapter id.
+    private fun requireBookId(novel: Novel): String = bookId(novel.url)
+        ?: throw IOException("Webnovel: could not determine the book id")
+
+    internal fun parseChapterList(html: String, bookId: String): List<Chapter> {
+        val doc = Jsoup.parse(html, baseUrl)
+        // Publish times are not in the rendered rows; the mobile layout has them
+        // in its __NEXT_DATA__, keyed by chapter id. The desktop layout only
+        // prints relative ages ("4 years ago"), so its chapters stay undated.
         val publishTimes = chapterPublishTimes(html)
-        // A real chapter link is /book/<bookId>/<chapterId>. Restricting to this
-        // book's id keeps "recommended" / sidebar book links out of the list.
-        return doc.select("a[href*=/book/$bookId/]").mapNotNull { anchor ->
+        // The desktop layout also links chapters from its "Read" button and its
+        // "Latest Release" line, both above the list; read only the list there.
+        val list = doc.selectFirst(".j_catalog_list") ?: doc
+        return list.select("a[href*=/book/]").mapNotNull { anchor ->
             val href = anchor.attr("href").trim().substringBefore('?').trimEnd('/')
-            val chapterSegment = href.substringAfter("/book/$bookId/", "")
-            if (chapterSegment.isEmpty() || chapterSegment.contains('/')) {
-                return@mapNotNull null
-            }
+            // Requiring this book's id keeps "recommended" links out of the list.
+            val chapterId = chapterId(href, bookId) ?: return@mapNotNull null
             val name = (anchor.selectFirst("strong")?.text()?.trim()
                 ?: anchor.attr("title").trim().takeIf { it.isNotEmpty() }
                 ?: anchor.ownText().trim())
                 .takeIf { it.isNotEmpty() } ?: return@mapNotNull null
             Chapter(
-                url = href,
+                // Hosts key chapters by url and sync them between devices, so a
+                // desktop row gets the url the mobile layout gives that chapter.
+                url = if (href.endsWith("/book/$bookId/$chapterId")) {
+                    href
+                } else {
+                    "$MOBILE_URL/book/$bookId/$chapterId"
+                },
                 name = name,
-                uploadDate = publishTimes[chapterSegment] ?: 0L,
+                uploadDate = publishTimes[chapterId] ?: 0L,
                 // VIP/locked rows carry a lock <svg>; free rows have none.
                 locked = anchor.selectFirst("svg") != null,
             )
@@ -712,7 +722,7 @@ class WebNovel :
     // --- Chapter content -----------------------------------------------------
 
     override suspend fun getPageList(chapter: Chapter): List<NovelPage> = withContext(Dispatchers.IO) {
-        pageListParse(execute(GET(resolveUrl(chapter.url))))
+        pageListParse(executeSuccessful(GET(resolveUrl(chapter.url))))
     }
 
     private fun pageListParse(response: Response): List<NovelPage> {
@@ -747,8 +757,13 @@ class WebNovel :
             if (pages.isNotEmpty()) return pages
         }
 
-        // Fallback for any server-rendered layout.
-        val scraped = Jsoup.parse(html, url)
+        // The desktop layout renders the text in the page, and marks a locked
+        // chapter's teaser on the elements around it.
+        val doc = Jsoup.parse(html, url)
+        if (doc.selectFirst(".chapter_content[data-islock=1], .cha-content._lock") != null) {
+            throw IOException(LOCKED_MESSAGE)
+        }
+        val scraped = doc
             .select(".cha-words p, .cha-content p, .j_chapterWrapper p")
             .mapNotNull { el ->
                 val text = el.text().trim()
@@ -768,6 +783,16 @@ class WebNovel :
 
     private suspend fun execute(request: Request): Response =
         withContext(Dispatchers.IO) { client.newCall(request).execute() }
+
+    /** [execute], but an HTTP error fails instead of being parsed as an empty page. */
+    private suspend fun executeSuccessful(request: Request): Response {
+        val response = execute(request)
+        if (!response.isSuccessful) {
+            response.close()
+            throw IOException("Webnovel: HTTP ${response.code} for ${response.request.url}")
+        }
+        return response
+    }
 
     private fun Response.bodyText(): String = body?.string().orEmpty()
 
@@ -879,6 +904,17 @@ class WebNovel :
             .takeIf { it.isNotEmpty() }
     }
 
+    /**
+     * Pulls the chapter id out of a link to a chapter of [bookId], either
+     * `/book/<bookId>/<chapterId>` or `/book/<slug>_<bookId>/<slug>_<chapterId>`.
+     */
+    private fun chapterId(url: String, bookId: String): String? {
+        val segments = url.substringAfter("/book/", "").split('/')
+        if (segments.size != 2) return null
+        val (book, chapter) = segments.map { it.substringAfterLast('_') }
+        return chapter.takeIf { book == bookId && it.isNotEmpty() && it.all(Char::isDigit) }
+    }
+
     private fun String.toNovelStatus(): NovelStatus = when {
         contains("Completed", ignoreCase = true) -> NovelStatus.COMPLETED
         contains("Hiatus", ignoreCase = true) -> NovelStatus.HIATUS
@@ -896,6 +932,8 @@ class WebNovel :
         private const val LOCKED_MESSAGE =
             "Webnovel: this chapter is locked — its full content requires a " +
                 "signed-in account that has unlocked it (Source settings → Account)."
+
+        private const val MOBILE_URL = "https://m.webnovel.com"
 
         // Webnovel's mobile browse endpoints.
         private const val RANKING_URL =

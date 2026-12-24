@@ -100,6 +100,33 @@ class NovelBuddyTest {
         assertTrue(error.message!!.contains("NovelBuddy")); assertEquals(2, requests.size)
     }
 
+    @Test fun `a chapter list cut off below the stated count fails from page data and the details API`() {
+        for (fromApi in listOf(false, true)) {
+            val source = countedSource(stated = 3278, returned = 3000, fromApi = fromApi)
+            val error = assertThrows(IOException::class.java) { runBlocking { source.getChapterList(novel) } }
+            assertTrue(error.message!!.contains("3000 of 3278"))
+        }
+    }
+
+    @Test fun `a complete list and a small count drift are accepted`() = runBlocking {
+        for (fromApi in listOf(false, true)) for (returned in listOf(3278, 3277, 3280)) {
+            val chapters = countedSource(stated = 3278, returned = returned, fromApi = fromApi).getChapterList(novel)
+            assertEquals(returned, chapters.size)
+            assertEquals(1f, chapters.first().chapterNumber)
+        }
+    }
+
+    private fun countedSource(stated: Int, returned: Int, fromApi: Boolean) = source(mutableListOf()) { path ->
+        val key = if (fromApi) "chapters_count" else "chaptersCount"
+        val counted = title.dropLast(1) + ""","stats":{"$key":$stated}}"""
+        val list = (returned downTo 1).joinToString(",") { """{"name":"Chapter $it","url":"/fixture-book/chapter-$it","number":$it}""" }
+        when {
+            path == "/fixture-book" -> 200 to if (fromApi) failedPage else page(counted)
+            path.startsWith("/titles/by-slug/") -> 200 to """{"success":true,"data":{"title":$counted}}"""
+            else -> 200 to """{"success":true,"data":{"chapters":[$list]}}"""
+        }
+    }
+
     @Test fun `malformed fallback JSON reports the source failure with its cause`() {
         val requests = mutableListOf<String>()
         val source = source(requests) { path -> if (path=="/fixture-book") 200 to failedPage else 200 to "<html>Unavailable</html>" }

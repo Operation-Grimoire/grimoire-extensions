@@ -26,7 +26,7 @@ import org.jsoup.Jsoup
 import java.io.IOException
 import java.time.Instant
 
-@SourceInfo(name = "NovelBuddy", lang = Language.EN, baseUrl = "https://novelbuddy.me", versionCode = 14)
+@SourceInfo(name = "NovelBuddy", lang = Language.EN, baseUrl = "https://novelbuddy.me", versionCode = 15)
 open class NovelBuddy :
     HttpSource(),
     PopularSource,
@@ -121,6 +121,11 @@ open class NovelBuddy :
         if (data.opt("success") == false) throw IOException("NovelBuddy: chapter list is unavailable. Please try again.")
         val chapters = data.optJSONObject("data")?.optJSONArray("chapters")
             ?: throw IOException("NovelBuddy: chapter list is unavailable. Please try again.")
+        // The app keeps whatever list it gets, so a cut-off one must fail instead of looking complete.
+        val stated = manga.statedChapterCount()
+        if (stated - chapters.length() > MAX_COUNT_DRIFT) {
+            throw IOException("NovelBuddy: incomplete chapter list (${chapters.length()} of $stated). Please try again.")
+        }
         (0 until chapters.length()).map { i ->
             val ch = chapters.getJSONObject(i)
             Chapter(
@@ -176,6 +181,10 @@ open class NovelBuddy :
     private fun JSONObject.hasRequiredDetails(): Boolean =
         (opt("id") as? String)?.isNotBlank() == true && (opt("name") as? String)?.isNotBlank() == true
 
+    /** Chapters the site says the title has, or 0 when it doesn't say. Page data and API spell the key differently. */
+    private fun JSONObject.statedChapterCount(): Int = optJSONObject("stats")
+        ?.let { it.optInt("chaptersCount", it.optInt("chapters_count", 0)) } ?: 0
+
     private suspend fun loadManga(url: String): JSONObject {
         val props = nextDataPageProps(getBody(url))
         props.optJSONObject("initialManga")?.takeIf { it.hasRequiredDetails() }?.let { return it }
@@ -228,5 +237,8 @@ open class NovelBuddy :
 
     companion object {
         private const val ANY = "Any"
+
+        /** Chapters can be added or removed between the two requests; a cut-off list misses far more. */
+        private const val MAX_COUNT_DRIFT = 20
     }
 }

@@ -174,11 +174,11 @@ class MirroredEpubSourceTest {
         }
         assertEquals("https://a.test/book/1", status517.url)
 
-        // HTTP 200 carrying non-empty __diamwall cookie (case-insensitive).
+        // Non-success response carrying non-empty __diamwall cookie (case-insensitive).
         Network.serve = {
             it.reply(
                 "<html><body>gate</body></html>",
-                status = 200,
+                status = 403,
                 headers = mapOf("Set-Cookie" to "__DiamWall=0xabc123; Path=/; Secure; SameSite=None"),
             )
         }
@@ -187,15 +187,52 @@ class MirroredEpubSourceTest {
         }
         assertEquals("https://a.test/book/2", cookieGate.url)
 
-        // Clearing cookie (__diamwall=;) must not be treated as a challenge.
+        // HTTP 200 carrying __diamwall cookie with a diamwall body marker still challenges.
         Network.serve = {
             it.reply(
-                "<html><body>ok</body></html>",
+                "<html><body>diamwall check</body></html>",
                 status = 200,
+                headers = mapOf("Set-Cookie" to "__diamwall=0xabc123; Path=/; Secure; SameSite=None"),
+            )
+        }
+        val bodyGate = assertThrows(CloudflareException::class.java) {
+            source.fetchUrl("https://a.test/book/3")
+        }
+        assertEquals("https://a.test/book/3", bodyGate.url)
+
+        // Successful 200 book page or EPUB refreshing __diamwall must NOT be rejected.
+        Network.serve = {
+            it.reply(
+                "<html><body><h1>Book</h1></body></html>",
+                status = 200,
+                headers = mapOf("Set-Cookie" to "__diamwall=0xabc123; Path=/; Secure; SameSite=None"),
+            )
+        }
+        source.fetchUrl("https://a.test/book/4").use { assertEquals(200, it.code) }
+
+        Network.serve = {
+            it.reply(
+                "PK\u0003\u0004epub",
+                status = 200,
+                type = "application/epub+zip",
+                headers = mapOf("Set-Cookie" to "__diamwall=0xabc123; Path=/; Secure; SameSite=None"),
+            )
+        }
+        source.fetchUrl("https://a.test/book/5").use { assertEquals(200, it.code) }
+
+        // Clearing cookie (__diamwall=;) on non-success must not be treated as a challenge.
+        Network.serve = {
+            it.reply(
+                "<html><body>forbidden</body></html>",
+                status = 403,
                 headers = mapOf("Set-Cookie" to "__diamwall=; Max-Age=0; Path=/"),
             )
         }
-        source.fetchUrl("https://a.test/book/3").use { assertEquals(200, it.code) }
+        val regularHttp = assertThrows(IOException::class.java) {
+            source.fetchUrl("https://a.test/book/6")
+        }
+        assertTrue(regularHttp !is CloudflareException)
+        assertEquals("HTTP 403 from a.test", regularHttp.message)
     }
 
     @Test

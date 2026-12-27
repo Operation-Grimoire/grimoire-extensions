@@ -139,13 +139,13 @@ abstract class MirroredEpubSource(private val defaults: List<String>) :
         }
         contentFailure?.let { failure ->
             if (outages.isNotEmpty()) {
-                suppressedOutages.forEach(failure::addSuppressed)
                 if (failure.mirrorLevel) {
                     throw ContentFailure(
                         "${failure.message} Fallback mirrors unavailable: ${outages.joinToString("; ")}.",
                         mirrorLevel = true,
                     ).apply { suppressedOutages.forEach(::addSuppressed) }
                 }
+                suppressedOutages.forEach(failure::addSuppressed)
             }
             throw failure
         }
@@ -184,9 +184,10 @@ abstract class MirroredEpubSource(private val defaults: List<String>) :
         val response = mirrorClient.newCall(request).execute()
         try {
             val path = response.request.url.encodedPath
+            val hasChallengeCookie = response.hasChallengeCookie()
             val isHeaderChallenge = response.header("cf-mitigated").equals("challenge", true) ||
                 response.code == 517 ||
-                response.hasChallengeCookie()
+                (!response.isSuccessful && hasChallengeCookie)
             val sample = if (isHeaderChallenge || response.peekBody(2).string() == "PK") {
                 ""
             } else {
@@ -194,6 +195,7 @@ abstract class MirroredEpubSource(private val defaults: List<String>) :
             }
             when {
                 isHeaderChallenge ||
+                    (hasChallengeCookie && sample.contains("diamwall")) ||
                     sample.contains("checking your browser") || sample.contains("<title>just a moment") ||
                     sample.contains("cf-chl-") || sample.contains("<title>captcha") ||
                     sample.contains("cf-turnstile") || sample.contains("<center>diamwall") ->

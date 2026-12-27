@@ -26,9 +26,10 @@ import java.util.zip.ZipOutputStream
 
 class ZLibraryTest {
     private object Network : SourceHttpPlatform, SourceBrowserCookies {
+        var cookieHeaderValue = "remix_userid=1; other_session=test"
         val expired = mutableListOf<Pair<HttpUrl, String>>()
         override val cookies = object : SourceCookieStore {
-            override fun cookieHeader(url: HttpUrl) = "remix_userid=1; other_session=test"
+            override fun cookieHeader(url: HttpUrl) = cookieHeaderValue
             override fun setCookie(url: HttpUrl, header: String) {
                 expired.add(url to header)
             }
@@ -410,5 +411,68 @@ class ZLibraryTest {
         val error = assertThrows(IOException::class.java) { runBlocking { source.searchNovels("Title", 1, emptyList()) } }
         assertEquals("Missing Z-Library book links.", error.message)
         assertEquals(source.hosts.map { "$it/" }, requests.map { it.url.resolve("/").toString() })
+    }
+
+    @Test
+    fun broadenedLoginRedirectsStopWithoutRotating() {
+        for (target in listOf(
+            "/signin",
+            "/sign-in",
+            "/auth",
+            "/users/login",
+            "/en/login",
+            "/?redirect=/book/7/title",
+        )) {
+            requests.clear()
+            respond { redirectedTo(target, "<h1>Sign in</h1>") }
+            val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+            assertEquals("Sign in to Z-Library using the source browser.", error.message, "target=$target")
+            assertEquals(1, requests.size, "target=$target")
+        }
+    }
+
+    @Test
+    fun unauthenticatedHomepageRedirectFailsOverThenPromptsSignIn() {
+        Network.cookieHeaderValue = ""
+        try {
+            respond { redirectedTo("/", "<title>Z-Library – world's largest e-book library</title>") }
+            val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+            assertEquals("Sign in to Z-Library using the source browser.", error.message)
+            assertEquals(source.hosts.size, requests.size)
+        } finally {
+            Network.cookieHeaderValue = "remix_userid=1; other_session=test"
+        }
+    }
+
+    @Test
+    fun unexpectedRedirectReportsRequestedAndFinalHostPlusFallbackOutages() {
+        respond {
+            when (requests.size) {
+                1 -> redirectedTo("https://other-mirror.test/welcome", "<h1>Welcome</h1>")
+                2 -> reply("Unavailable", 503)
+                else -> throw UnknownHostException("z-library.ec down")
+            }
+        }
+        val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+        val message = error.message!!
+        assertTrue(message.contains("z-lib.gd redirected to other-mirror.test (/welcome)"), message)
+        assertTrue(message.contains("Fallback mirrors unavailable:"), message)
+        assertTrue(message.contains("z-lib.gl: HTTP 503"), message)
+        assertTrue(message.contains("z-library.ec: z-library.ec down"), message)
+        assertEquals(source.hosts.size, requests.size)
+    }
+
+    @Test
+    fun diamwallHttp517TriggersCloudflareExceptionWithoutRotation() {
+        respond {
+            reply("", 517).newBuilder()
+                .header("Set-Cookie", "__diamwall=0xdeadbeef; Path=/; Secure; SameSite=None")
+                .build()
+        }
+        val error = assertThrows(CloudflareException::class.java) {
+            runBlocking { source.getNovelDetails(novel) }
+        }
+        assertTrue(error.url.endsWith("/book/7/title"))
+        assertEquals(1, requests.size)
     }
 }

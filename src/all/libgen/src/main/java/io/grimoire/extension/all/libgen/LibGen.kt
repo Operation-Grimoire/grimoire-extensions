@@ -11,12 +11,13 @@ import io.grimoire.extensions.lib.MirroredEpubSource
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 
 @SourceInfo(
     name = "Library Genesis",
     lang = Language.MULTI,
-    baseUrl = "https://libgen.la",
-    versionCode = 11,
+    baseUrl = "https://libgen.bz",
+    versionCode = 12,
 )
 class LibGen :
     MirroredEpubSource(DEFAULT_MIRRORS),
@@ -48,14 +49,14 @@ class LibGen :
         onMirror { host -> parseResults(search(host, query.trim(), page)) }
 
     override fun checkMirror(host: String) {
-        parseResults(search(host, BROWSE_SEED, 1))
+        parseResults(search(host, BROWSE_SEED, 1, covers = false))
     }
 
     // Built in LibGen's "Google mode" (gmode=on): `ext:epub` constrains to EPUB
     // and `lang:<iso639-2>` to a language — both server-side. Several enabled
     // languages can't be OR'd in one query, so the request rotates through them
     // by page (each page is one language; paging surfaces the rest).
-    private fun search(host: String, query: String, page: Int): Document {
+    private fun search(host: String, query: String, page: Int, covers: Boolean = true): Document {
         val codes = enabledLanguages.sortedBy { it.code }.mapNotNull { LANGUAGE_CODES[it] }
         val offset = (page - 1).coerceAtLeast(0)
         val lang = if (codes.isEmpty()) null else codes[offset % codes.size]
@@ -76,19 +77,21 @@ class LibGen :
             .addQueryParameter("topics[]", "f")
             .addQueryParameter("topics[]", "l")
             .addQueryParameter("curtab", "f")
-            .addQueryParameter("res", "100")
+            .addQueryParameter("res", SEARCH_RESULTS_PER_PAGE.toString())
             .addQueryParameter("gmode", "on")
-            .addQueryParameter("covers", "on")
-            .apply { if (number > 1) addQueryParameter("page", number.toString()) }
+            .apply {
+                if (covers) addQueryParameter("covers", "on")
+                if (number > 1) addQueryParameter("page", number.toString())
+            }
             .build()
         return page(url.toString(), "$host/")
     }
 
     private fun parseResults(doc: Document): List<Novel> {
-        val rows = doc.select("tr, .book-card, .book-item")
+        val rows = doc.select("tr:has(td), .book-card, .book-item")
         var sawEpub = false
         val novels = rows.mapNotNull { row ->
-            val cells = row.select("td")
+            val cells = if (row.tagName().equals("tr", true)) row.select("td") else emptyList()
             val format = row.attr("data-extension").ifBlank { row.selectFirst(".extension, .format")?.text().orEmpty() }
             if (!format.equals("epub", true) && cells.none { it.text().equals("epub", true) }) return@mapNotNull null
             sawEpub = true
@@ -102,7 +105,8 @@ class LibGen :
                 ?: row.attr("data-edition-id")
             val language = row.selectFirst(".language")?.text() ?: cells.getOrNull(cells.size - 5)?.text()
             val author = row.selectFirst(".author")?.text() ?: cells.getOrNull(cells.size - 8)?.text()
-            listing(id, md5, title, language, author, row.selectFirst("img")?.imageUrl(doc.baseUri()))
+            val cover = row.select("img").firstNotNullOfOrNull { it.coverUrl(doc.baseUri()) }
+            listing(id, md5, title, language, author, cover)
         }
         if (novels.isNotEmpty()) return filterLanguages(novels)
         // Some mirrors expose the file records as JSON embedded alongside the table.
@@ -129,7 +133,7 @@ class LibGen :
         if (doc.select("a[href*=curtab=f] .badge").any { it.text() == "0" } ||
             doc.text().contains("no results", true) || (!sawEpub && doc.selectFirst("a[href*=edition.php]") != null)
         ) return emptyList()
-        throw ContentFailure("Unrecognized LibGen search page.")
+        throw ContentFailure("Unrecognized LibGen search page.", mirrorLevel = true)
     }
 
     private fun filterLanguages(novels: List<Novel>): List<Novel> =
@@ -193,15 +197,20 @@ class LibGen :
             title = title,
             language = toLanguage(field("language")),
             author = field("author")?.removePrefix("by ")?.trim()?.takeIf { it.isNotEmpty() },
-            // Prefer the real cover; the /editioncovers/ path is a 0-byte placeholder.
-            thumbnailUrl = doc.selectFirst("img[src*=/covers/], img[src*=/fictioncovers/]")
-                ?.imageUrl(pageUrl),
+            // Match lazy-loaded cover attributes and skip 0-byte /editioncovers/ placeholders.
+            thumbnailUrl = doc.select(DETAIL_COVER_SELECTOR).firstNotNullOfOrNull { it.coverUrl(pageUrl) },
             description = description,
             genres = genres,
             status = NovelStatus.COMPLETED,
             initialized = true,
         )
     }
+
+    private fun Element.coverUrl(base: String): String? =
+        COVER_ATTRS.firstNotNullOfOrNull { attr ->
+            attr(attr).takeUnless { src -> "blank.png" in src || "/editioncovers/" in src }
+                ?.let { src -> resolve(base, src) }
+        }
 
     // --- EpubSource -----------------------------------------------------------
 
@@ -227,6 +236,13 @@ class LibGen :
     companion object {
         // Seed for empty searches and configuration validation.
         private const val BROWSE_SEED = "novel"
+        internal const val SEARCH_RESULTS_PER_PAGE = 25
+        private val COVER_ATTRS = listOf("data-src", "data-original", "data-flickity-lazyload", "src")
+        private const val DETAIL_COVER_SELECTOR =
+            "img[data-src*=/covers/], img[data-src*=/fictioncovers/], " +
+                "img[data-original*=/covers/], img[data-original*=/fictioncovers/], " +
+                "img[data-flickity-lazyload*=/covers/], img[data-flickity-lazyload*=/fictioncovers/], " +
+                "img[src*=/covers/], img[src*=/fictioncovers/]"
 
         // Offered language -> LibGen `lang:` code (ISO 639-2/B, the bibliographic
         // three-letter form the catalogue uses).
@@ -244,11 +260,11 @@ class LibGen :
         )
 
         private val DEFAULT_MIRRORS = listOf(
-            "https://libgen.la",
-            "https://libgen.vg",
             "https://libgen.bz",
-            "https://libgen.gl",
+            "https://libgen.la",
             "https://libgen.li",
+            "https://libgen.gl",
+            "https://libgen.vg",
         )
     }
 }

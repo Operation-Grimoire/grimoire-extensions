@@ -14,6 +14,7 @@ import io.grimoire.api.util.richDescription
 import io.grimoire.extensions.lib.MirroredEpubSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -22,7 +23,7 @@ import org.jsoup.nodes.Document
     name = "Z-Library",
     lang = Language.MULTI,
     baseUrl = "https://z-lib.gd",
-    versionCode = 38,
+    versionCode = 39,
 )
 class ZLibrary :
     MirroredEpubSource(DEFAULT_MIRRORS),
@@ -191,28 +192,81 @@ class ZLibrary :
         }
     }
 
-    private fun book(host: String, novel: Novel): Document {
+    private fun isLoginRedirect(url: HttpUrl): Boolean {
+        if (url.host.startsWith("singlelogin.")) return true
+        val segments = url.pathSegments.map { it.lowercase() }.filter { it.isNotEmpty() }
+        val first = segments.firstOrNull().orEmpty()
+        val second = segments.getOrNull(1).orEmpty()
+        if (first.startsWith("login") || first in LOGIN_SEGMENTS) return true
+        if ((first in ACCOUNT_SEGMENTS || first.length == 2) &&
+            (second.startsWith("login") || second in LOGIN_SEGMENTS)
+        ) return true
+        if (segments.isEmpty() && url.queryParameterNames.any { it.equals("redirect", true) }) return true
+        return false
+    }
+
+    private fun hasSessionCookie(origin: String): Boolean {
+        val raw = SourceCookies.header(origin)
+        val userId = cookieValue(raw, "remix_userid")
+        return (!userId.isNullOrBlank() && userId != "0") ||
+            !cookieValue(raw, "remix_userkey").isNullOrBlank()
+    }
+
+    private fun isHomepageRedirect(requestedHost: String, final: HttpUrl?, isHomepageTitle: Boolean): Boolean {
+        if (isHomepageTitle) return true
+        if (final == null || !final.host.equals(requestedHost, true)) return false
+        val segments = final.pathSegments.filter { it.isNotEmpty() }
+        return segments.isEmpty() || (segments.size == 1 && segments[0].length == 2)
+    }
+
+    private fun book(host: String, novel: Novel, onLoggedOutHomepage: () -> Unit = {}): Document {
         val path = bookPath(host, novel.url) ?: throw ActionRequired("Invalid Z-Library book URL.")
         val doc = page("$host$path")
         checkAccess(doc)
         val final = doc.baseUri().toHttpUrlOrNull()
-        if (final != null && (final.host.startsWith("singlelogin.") ||
-                final.pathSegments.firstOrNull().orEmpty().startsWith("login"))
-        ) throw ActionRequired("Sign in to Z-Library using the source browser.")
+        if (final != null && isLoginRedirect(final)) {
+            throw ActionRequired("Sign in to Z-Library using the source browser.")
+        }
+        val isHomepage = doc.title().contains("largest e-book library", true)
         // Any book page is accepted, including another host or a canonical edition
         // with a different ID. Anything else (the homepage, a parked or dead mirror)
         // is retried on the next mirror; the message is reported if all of them do so.
-        if (bookPath(host, doc.baseUri()) == null || doc.title().contains("largest e-book library", true)) {
+        if (bookPath(host, doc.baseUri()) == null || isHomepage) {
+            val requestedHost = host.toHttpUrlOrNull()?.host ?: host
+            if (isHomepageRedirect(requestedHost, final, isHomepage) && !hasSessionCookie(host)) {
+                onLoggedOutHomepage()
+            }
+            val destinationHost = final?.host ?: host
+            val destinationPath = final?.encodedPath ?: "/"
+            val detail = "$requestedHost redirected to $destinationHost ($destinationPath)"
             throw ContentFailure(
-                "Book redirected away from ${final?.host ?: host}. " +
+                "Book redirected away from $requestedHost ($detail). " +
                     "Sign in to Z-Library in the source browser or set a working mirror in Source Settings.",
+                mirrorLevel = true,
             )
         }
         return doc
     }
 
-    override suspend fun getNovelDetails(novel: Novel): Novel = onMirror { host ->
-        val doc = book(host, novel)
+    private suspend fun <T> withBookMirror(operation: (String, () -> Unit) -> T): T {
+        val sawLoggedOutHomepage = java.util.concurrent.atomic.AtomicBoolean(false)
+        try {
+            return onMirror { host -> operation(host) { sawLoggedOutHomepage.set(true) } }
+        } catch (e: ContentFailure) {
+            if (sawLoggedOutHomepage.get() && e.mirrorLevel &&
+                e.message.orEmpty().startsWith("Book redirected away from ") &&
+                !hasSessionCookie(baseUrl)
+            ) {
+                throw ActionRequired("Sign in to Z-Library using the source browser.").apply {
+                    e.suppressed.forEach(::addSuppressed)
+                }
+            }
+            throw e
+        }
+    }
+
+    override suspend fun getNovelDetails(novel: Novel): Novel = withBookMirror { host, onLoggedOutHomepage ->
+        val doc = book(host, novel, onLoggedOutHomepage)
         val pageUrl = doc.baseUri()
         fun meta(prop: String) =
             doc.selectFirst("meta[property=og:$prop], meta[name=$prop]")
@@ -295,8 +349,8 @@ class ZLibrary :
         return resolve(doc.baseUri(), raw.trim().trim('\'', '"'))?.takeUnless { "/read/" in it || "reader." in it }
     }
 
-    override suspend fun getEpub(novel: Novel): ByteArray = onMirror { host ->
-        var doc = book(host, novel)
+    override suspend fun getEpub(novel: Novel): ByteArray = withBookMirror { host, onLoggedOutHomepage ->
+        var doc = book(host, novel, onLoggedOutHomepage)
         val format = doc.selectFirst(".property_file .property_value, [itemprop=bookFormat]")?.text()
         if (!format.isNullOrBlank() && !format.contains("epub", true)) {
             throw ActionRequired("EPUB unavailable. Choose an EPUB edition.")
@@ -316,7 +370,7 @@ class ZLibrary :
                 )
                 if (!response.header("Content-Type").orEmpty().contains("html", true) &&
                     !response.peekBody(128).string().trimStart().startsWith("<")
-                ) return@onMirror epub(response)
+                ) return@withBookMirror epub(response)
                 doc = Jsoup.parse(response.body!!.string(), response.request.url.toString())
                 checkAccess(doc)
             }
@@ -340,6 +394,8 @@ class ZLibrary :
             ?.takeIf { it.isNotEmpty() }
 
     companion object {
+        private val LOGIN_SEGMENTS = setOf("login", "signin", "sign-in", "auth", "sso", "oauth")
+        private val ACCOUNT_SEGMENTS = setOf("users", "user", "account", "accounts")
         private val DEFAULT_MIRRORS = listOf(
             "https://z-lib.gd",
             "https://z-lib.gl",

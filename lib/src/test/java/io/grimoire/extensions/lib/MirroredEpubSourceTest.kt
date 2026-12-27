@@ -123,12 +123,11 @@ class MirroredEpubSourceTest {
         var now = 10_000L
         val source = newSource(clock = { now })
 
-        val cases = listOf(
-            CloudflareException("https://a.test", "verify") to false,
-            source.actionError("sign in") to false,
-            source.contentError("missing file") to true,
-        )
-        for ((err, rotates) in cases) {
+        // Non-retryable exceptions stop at a.test and never cool it.
+        for (err in listOf(
+            CloudflareException("https://a.test", "verify"),
+            source.actionError("sign in"),
+        )) {
             source.setActiveHost("https://a.test")
             val attempted = mutableListOf<String>()
             assertThrows(IOException::class.java) {
@@ -139,10 +138,7 @@ class MirroredEpubSourceTest {
                     }
                 }
             }
-            assertEquals(
-                if (rotates) listOf("https://a.test", "https://b.test", "https://c.test") else listOf("https://a.test"),
-                attempted,
-            )
+            assertEquals(listOf("https://a.test"), attempted)
 
             val calls = mutableListOf<String>()
             source.setActiveHost("https://a.test")
@@ -153,6 +149,26 @@ class MirroredEpubSourceTest {
             assertEquals("https://a.test", result)
             assertEquals(listOf("https://a.test"), calls)
         }
+
+        // ContentFailure rotates to healthy b.test (leaving b.test uncooled) and must NOT cool a.test.
+        source.setActiveHost("https://a.test")
+        val attempted = mutableListOf<String>()
+        val fallbackResult = source.runOp { host ->
+            attempted += host
+            if (host == "https://a.test") throw source.contentError("missing file")
+            host
+        }
+        assertEquals("https://b.test", fallbackResult)
+        assertEquals(listOf("https://a.test", "https://b.test"), attempted)
+
+        val calls = mutableListOf<String>()
+        source.setActiveHost("https://a.test")
+        val nextResult = source.runOp { host ->
+            calls += host
+            host
+        }
+        assertEquals("https://a.test", nextResult)
+        assertEquals(listOf("https://a.test"), calls)
     }
 
     @Test

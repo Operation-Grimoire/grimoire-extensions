@@ -32,7 +32,7 @@ import java.net.URLEncoder
     name = "NovGo",
     lang = Language.EN,
     baseUrl = "https://novgo.net",
-    versionCode = 16,
+    versionCode = 17,
 )
 class NovGo :
     ParsedHttpSource(),

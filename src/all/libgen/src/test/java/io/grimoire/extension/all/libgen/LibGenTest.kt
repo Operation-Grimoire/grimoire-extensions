@@ -181,4 +181,81 @@ class LibGenTest {
         assertTrue(source.searchNovels("Book", 1, emptyList()).isEmpty())
         assertEquals(1, requests.size)
     }
+
+    @Test
+    fun fastestMirrorIsFirstAndUsesLighterSearch() = runBlocking {
+        assertEquals("https://libgen.bz", source.baseUrl)
+        assertEquals(
+            listOf(
+                "https://libgen.bz",
+                "https://libgen.la",
+                "https://libgen.li",
+                "https://libgen.gl",
+                "https://libgen.vg",
+            ),
+            source.hosts,
+        )
+        respond { reply("<p>No results</p>") }
+        source.searchNovels("Witcher", 2, emptyList())
+        assertEquals("25", requests.single().url.queryParameter("res"))
+        assertEquals("2", requests.single().url.queryParameter("page"))
+        assertEquals("on", requests.single().url.queryParameter("covers"))
+
+        requests.clear()
+        respond {
+            reply("""
+                <table><tr><th>Header</th></tr>
+                <tr><td><a href="edition.php?id=7">Book</a></td><td>epub</td>
+                <td><a href="ads.php?md5=$md5">1</a></td></tr></table>
+            """)
+        }
+        assertTrue(source.validateConfiguration().success)
+        assertEquals("25", requests.single().url.queryParameter("res"))
+        assertNull(requests.single().url.queryParameter("covers"))
+    }
+
+    @Test
+    fun filtersEditionCoversPlaceholderAndSupportsLazyDetailCovers() = runBlocking {
+        respond {
+            reply("""
+                <table>
+                  <tr><th>Title</th><th>Format</th></tr>
+                  <tr>
+                    <td><img src="/editioncovers/placeholder.jpg"></td>
+                    <td><a href="edition.php?id=7">No Cover Book</a></td>
+                    <td>epub</td>
+                    <td><a href="ads.php?md5=$md5">1</a></td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <img data-src="/editioncovers/bad.jpg" src="/covers/real.jpg">
+                    </td>
+                    <td><a href="edition.php?id=8">Real Cover Book</a></td>
+                    <td>epub</td>
+                    <td><a href="ads.php?md5=${"b".repeat(32)}">1</a></td>
+                  </tr>
+                </table>
+            """)
+        }
+        val items = source.searchNovels("Book", 1, emptyList())
+        assertEquals(2, items.size)
+        assertNull(items[0].thumbnailUrl)
+        assertEquals("${source.activeHost}/covers/real.jpg", items[1].thumbnailUrl)
+
+        for ((attr, coverPath) in listOf(
+            "data-src" to "/covers/lazy-src.jpg",
+            "data-original" to "/fictioncovers/lazy-orig.jpg",
+            "data-flickity-lazyload" to "/covers/flickity.jpg",
+        )) {
+            respond {
+                reply("""
+                    <p><strong>Title:</strong> Book</p>
+                    <img src="/editioncovers/0byte.jpg">
+                    <img $attr="$coverPath">
+                """)
+            }
+            val details = source.getNovelDetails(novel)
+            assertEquals("${source.activeHost}$coverPath", details.thumbnailUrl)
+        }
+    }
 }

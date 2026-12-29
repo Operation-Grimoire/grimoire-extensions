@@ -28,6 +28,83 @@ class NovelBuddyTest {
         }.build()
     }
 
+    // Reduced from the 29 Dec 2026 title page, chapter list and reader responses.
+    private val shadowPath = "/titles/VYPGVZ8z-shadow-slave"
+    private val firstPath = "$shadowPath/DoQwZ1K8-chapter-1-nightmare-begins"
+    private val shadow = """{"id":"VYPGVZ8z","url":"$shadowPath","slug":"shadow-slave","name":"Shadow Slave","cv":1798526126241}"""
+    private val first = """{"id":"DoQwZ1K8","url":"$firstPath","slug":"chapter-1-nightmare-begins","name":"Chapter 1: Nightmare Begins","number":1}"""
+    private val last = """{"id":"Dxw74v3Y","url":"$shadowPath/Dxw74v3Y-chapter-3282-gift-of-life","slug":"chapter-3282-gift-of-life","name":"Chapter 3282 Gift of Life","number":3282}"""
+
+    @Test fun `browse search details and saved paths use the same title and chapter keys`() = runBlocking {
+        val old = "/shadow-slave"
+        val oldFirst = "$old/chapter-1-nightmare-begins"
+        val source = source(mutableListOf()) { path ->
+            200 to when (path) {
+                "/popular?page=1", "/latest?page=1" ->
+                    """<script id="__NEXT_DATA__">{"props":{"pageProps":{"items":[$shadow]}}}</script>"""
+                "/titles/search?q=Shadow&page=1&limit=24" -> """{"data":{"items":[$shadow]}}"""
+                old, shadowPath -> page(shadow)
+                "/titles/VYPGVZ8z/chapters?cv=1798526126241" -> """{"data":{"chapters":[$last,$first]}}"""
+                oldFirst, firstPath ->
+                    """<script id="__NEXT_DATA__">{"props":{"pageProps":{"initialChapter":{"content":"<p>Text</p>"}}}}</script>"""
+                else -> error("Unexpected request $path")
+            }
+        }
+        val popular = source.getPopularNovels(1).single()
+        assertEquals(old, popular.url)
+        assertEquals(old, source.getLatestUpdates(1).single().url)
+        assertEquals(old, source.searchNovels("Shadow", 1, emptyList()).single().url)
+        for (path in listOf(old, "https://novelbuddy.me$old", shadowPath)) {
+            val saved = popular.copy(url = path)
+            assertEquals(old, source.getNovelDetails(saved).url)
+            val chapters = source.getChapterList(saved)
+            assertEquals(listOf(oldFirst, "$old/chapter-3282-gift-of-life"), chapters.map { it.url })
+            assertEquals(listOf(1f, 3282f), chapters.map { it.chapterNumber })
+            assertEquals("Chapter 1: Nightmare Begins", chapters.first().name)
+            for (url in listOf(oldFirst, firstPath)) {
+                assertEquals(1, source.getPageList(chapters.first().copy(url = url)).size)
+            }
+        }
+    }
+
+    @Test fun `an ID path with a timed out page still looks up the plain slug`() = runBlocking {
+        val source = source(mutableListOf()) { path ->
+            200 to when (path) {
+                shadowPath -> failedPage
+                "/titles/by-slug/shadow-slave?include=details" -> """{"success":true,"data":{"title":$shadow}}"""
+                else -> error("Unexpected request $path")
+            }
+        }
+        assertEquals("/shadow-slave", source.getNovelDetails(novel.copy(url = shadowPath)).url)
+    }
+
+    @Test fun `titles without a legacy slug keep the supplied paths`() = runBlocking {
+        val onlyId = """{"id":"VYPGVZ8z","url":"$shadowPath","name":"Shadow Slave"}"""
+        val source = source(mutableListOf()) { path ->
+            200 to when (path) {
+                "/titles/search?q=Shadow&page=1&limit=24" -> """{"data":{"items":[$onlyId]}}"""
+                shadowPath -> page(onlyId)
+                "/titles/VYPGVZ8z/chapters?cv=" -> """{"data":{"chapters":[$first]}}"""
+                else -> error("Unexpected request $path")
+            }
+        }
+        val book = source.searchNovels("Shadow", 1, emptyList()).single()
+        assertEquals(shadowPath, book.url)
+        val details = source.getNovelDetails(book)
+        assertEquals(shadowPath, details.url)
+        assertEquals(firstPath, source.getChapterList(details).single().url)
+    }
+
+    @Test fun `ambiguous and missing chapter slugs keep distinct API paths`() = runBlocking {
+        val other = first.replace("DoQwZ1K8", "OtherId")
+        val noSlug = """{"id":"NoSlug","url":"$shadowPath/NoSlug","number":2}"""
+        val source = source(mutableListOf()) { path ->
+            200 to if (path == shadowPath) page(shadow) else """{"data":{"chapters":[$noSlug,$other,$first]}}"""
+        }
+        val chapters = source.getChapterList(novel.copy(url = shadowPath))
+        assertEquals(listOf(firstPath, firstPath.replace("DoQwZ1K8", "OtherId"), "$shadowPath/NoSlug"), chapters.map { it.url })
+    }
+
     @Test fun `valid SSR details do not request the fallback`() = runBlocking {
         val requests = mutableListOf<String>()
         val source = source(requests) { path -> assertEquals("/fixture-book", path); 200 to page(title) }
@@ -45,7 +122,7 @@ class NovelBuddyTest {
             else -> error("Unexpected request $path")
         } }
         val actual = source.getNovelDetails(novel)
-        assertEquals("Fixture Book", actual.title); assertEquals("https://novelbuddy.me/fixture-book", actual.url)
+        assertEquals("Fixture Book", actual.title); assertEquals("/fixture-book", actual.url)
         assertEquals(listOf("Fantasy"), actual.genres); assertEquals(4.5f, actual.rating)
         assertTrue(actual.description!!.contains("story")); assertTrue(actual.initialized)
         assertEquals(listOf("novelbuddy.me/fixture-book", "api.novelbuddy.me/titles/by-slug/fixture-book?include=details"), requests)
@@ -108,8 +185,13 @@ class NovelBuddyTest {
         }
     }
 
+    @Test fun `the first chapter beyond the allowed drift fails`() {
+        val source = countedSource(stated = 22, returned = 1, fromApi = false)
+        assertThrows(IOException::class.java) { runBlocking { source.getChapterList(novel) } }
+    }
+
     @Test fun `a complete list and a small count drift are accepted`() = runBlocking {
-        for (fromApi in listOf(false, true)) for (returned in listOf(3278, 3277, 3280)) {
+        for (fromApi in listOf(false, true)) for (returned in listOf(3278, 3258, 3280)) {
             val chapters = countedSource(stated = 3278, returned = returned, fromApi = fromApi).getChapterList(novel)
             assertEquals(returned, chapters.size)
             assertEquals(1f, chapters.first().chapterNumber)

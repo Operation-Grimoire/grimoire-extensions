@@ -87,7 +87,7 @@ open class NovelBuddy :
         val ratingRaw = manga.optDouble("rating", Double.NaN)
         val rating = if (!ratingRaw.isNaN() && ratingRaw > 0) ratingRaw.toFloat() else null
         Novel(
-            url = url,
+            url = manga.titlePath() ?: url.toHttpUrl().encodedPath,
             title = manga.getString("name"),
             language = lang,
             thumbnailUrl = manga.optString("cover").takeIf { it.isNotEmpty() },
@@ -116,7 +116,7 @@ open class NovelBuddy :
         val manga = loadManga(resolveUrl(novel.url))
         val mangaId = manga.getString("id")
         val cv = manga.optString("cv")
-        val slug = manga.optString("slug")
+        val slug = manga.slug()
         val data = JSONObject(getBody("$apiBase/titles/$mangaId/chapters?cv=$cv"))
         if (data.opt("success") == false) throw IOException("NovelBuddy: chapter list is unavailable. Please try again.")
         val chapters = data.optJSONObject("data")?.optJSONArray("chapters")
@@ -126,17 +126,23 @@ open class NovelBuddy :
         if (stated - chapters.length() > MAX_COUNT_DRIFT) {
             throw IOException("NovelBuddy: incomplete chapter list (${chapters.length()} of $stated). Please try again.")
         }
-        (0 until chapters.length()).map { i ->
-            val ch = chapters.getJSONObject(i)
+        // The site redirects the original slug paths. Keep those library keys, but never
+        // collapse two different chapter IDs onto the same path.
+        val rows = List(chapters.length()) { chapters.getJSONObject(it) }
+        val occurrences = rows.groupingBy { it.slug() }.eachCount()
+        rows.asReversed().map { ch ->
+            val chapterSlug = ch.slug()
+            val path = (ch.opt("url") as? String)?.takeIf { it.isNotBlank() }
+            val useSlug = slug != null && chapterSlug != null && occurrences[chapterSlug] == 1 &&
+                (path == null || path == "/titles/$mangaId-$slug/${ch.optString("id")}-$chapterSlug")
             Chapter(
-                // The API now returns the full chapter path; fall back to composing it
-                // from the manga + chapter slug for resilience.
-                url = ch.optString("url").ifEmpty { "/$slug/${ch.getString("slug")}" },
+                url = if (useSlug) "/$slug/$chapterSlug" else path
+                    ?: throw IOException("NovelBuddy: missing chapter address."),
                 name = ch.optString("name").ifEmpty { "Chapter ${ch.optString("number")}" },
                 chapterNumber = ch.optDouble("number", -1.0).toFloat(),
                 uploadDate = parseIsoDate(ch.optString("updated_at")),
             )
-        }.reversed()
+        }
     }
 
     override suspend fun getPageList(chapter: Chapter): List<NovelPage> = withContext(Dispatchers.IO) {
@@ -189,8 +195,9 @@ open class NovelBuddy :
         val props = nextDataPageProps(getBody(url))
         props.optJSONObject("initialManga")?.takeIf { it.hasRequiredDetails() }?.let { return it }
         // SSR can time out while the public endpoint used by the site still works.
-        val slug = url.toHttpUrl().pathSegments.lastOrNull { it.isNotEmpty() }
-            ?: throw IOException("NovelBuddy: invalid novel URL")
+        val segments = url.toHttpUrl().pathSegments.filter { it.isNotEmpty() }
+        val last = segments.lastOrNull() ?: throw IOException("NovelBuddy: invalid novel URL")
+        val slug = if (segments.size == 2 && segments.first() == "titles") last.substringAfter('-') else last
         val apiUrl = apiBase.toHttpUrl().newBuilder().addPathSegments("titles/by-slug")
             .addPathSegment(slug).addQueryParameter("include", "details").build()
         val response = try {
@@ -216,8 +223,14 @@ open class NovelBuddy :
         }
     }
 
+    private fun JSONObject.slug(): String? = (opt("slug") as? String)?.takeIf { it.isNotBlank() }
+
+    // Browse, search and details must agree on the same relative library key.
+    private fun JSONObject.titlePath(): String? = slug()?.let { "/$it" }
+        ?: (opt("url") as? String)?.takeIf { it.startsWith("/titles/") }
+
     private fun itemToNovel(item: JSONObject) = Novel(
-        url = "/${item.getString("slug")}",
+        url = item.titlePath() ?: throw IOException("NovelBuddy: missing title address."),
         title = item.getString("name"),
         language = lang,
         thumbnailUrl = item.optString("cover").takeIf { it.isNotEmpty() },

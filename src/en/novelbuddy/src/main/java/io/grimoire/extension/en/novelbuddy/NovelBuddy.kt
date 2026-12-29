@@ -26,7 +26,7 @@ import org.jsoup.Jsoup
 import java.io.IOException
 import java.time.Instant
 
-@SourceInfo(name = "NovelBuddy", lang = Language.EN, baseUrl = "https://novelbuddy.me", versionCode = 14)
+@SourceInfo(name = "NovelBuddy", lang = Language.EN, baseUrl = "https://novelbuddy.me", versionCode = 15)
 open class NovelBuddy :
     HttpSource(),
     PopularSource,
@@ -87,7 +87,7 @@ open class NovelBuddy :
         val ratingRaw = manga.optDouble("rating", Double.NaN)
         val rating = if (!ratingRaw.isNaN() && ratingRaw > 0) ratingRaw.toFloat() else null
         Novel(
-            url = url,
+            url = manga.titlePath() ?: url.toHttpUrl().encodedPath,
             title = manga.getString("name"),
             language = lang,
             thumbnailUrl = manga.optString("cover").takeIf { it.isNotEmpty() },
@@ -116,22 +116,33 @@ open class NovelBuddy :
         val manga = loadManga(resolveUrl(novel.url))
         val mangaId = manga.getString("id")
         val cv = manga.optString("cv")
-        val slug = manga.optString("slug")
+        val slug = manga.slug()
         val data = JSONObject(getBody("$apiBase/titles/$mangaId/chapters?cv=$cv"))
         if (data.opt("success") == false) throw IOException("NovelBuddy: chapter list is unavailable. Please try again.")
         val chapters = data.optJSONObject("data")?.optJSONArray("chapters")
             ?: throw IOException("NovelBuddy: chapter list is unavailable. Please try again.")
-        (0 until chapters.length()).map { i ->
-            val ch = chapters.getJSONObject(i)
+        // The app keeps whatever list it gets, so a cut-off one must fail instead of looking complete.
+        val stated = manga.statedChapterCount()
+        if (stated - chapters.length() > MAX_COUNT_DRIFT) {
+            throw IOException("NovelBuddy: incomplete chapter list (${chapters.length()} of $stated). Please try again.")
+        }
+        // The site redirects the original slug paths. Keep those library keys, but never
+        // collapse two different chapter IDs onto the same path.
+        val rows = List(chapters.length()) { chapters.getJSONObject(it) }
+        val occurrences = rows.groupingBy { it.slug() }.eachCount()
+        rows.asReversed().map { ch ->
+            val chapterSlug = ch.slug()
+            val path = (ch.opt("url") as? String)?.takeIf { it.isNotBlank() }
+            val useSlug = slug != null && chapterSlug != null && occurrences[chapterSlug] == 1 &&
+                (path == null || path == "/titles/$mangaId-$slug/${ch.optString("id")}-$chapterSlug")
             Chapter(
-                // The API now returns the full chapter path; fall back to composing it
-                // from the manga + chapter slug for resilience.
-                url = ch.optString("url").ifEmpty { "/$slug/${ch.getString("slug")}" },
+                url = if (useSlug) "/$slug/$chapterSlug" else path
+                    ?: throw IOException("NovelBuddy: missing chapter address."),
                 name = ch.optString("name").ifEmpty { "Chapter ${ch.optString("number")}" },
                 chapterNumber = ch.optDouble("number", -1.0).toFloat(),
                 uploadDate = parseIsoDate(ch.optString("updated_at")),
             )
-        }.reversed()
+        }
     }
 
     override suspend fun getPageList(chapter: Chapter): List<NovelPage> = withContext(Dispatchers.IO) {
@@ -176,12 +187,17 @@ open class NovelBuddy :
     private fun JSONObject.hasRequiredDetails(): Boolean =
         (opt("id") as? String)?.isNotBlank() == true && (opt("name") as? String)?.isNotBlank() == true
 
+    /** Chapters the site says the title has, or 0 when it doesn't say. Page data and API spell the key differently. */
+    private fun JSONObject.statedChapterCount(): Int = optJSONObject("stats")
+        ?.let { it.optInt("chaptersCount", it.optInt("chapters_count", 0)) } ?: 0
+
     private suspend fun loadManga(url: String): JSONObject {
         val props = nextDataPageProps(getBody(url))
         props.optJSONObject("initialManga")?.takeIf { it.hasRequiredDetails() }?.let { return it }
         // SSR can time out while the public endpoint used by the site still works.
-        val slug = url.toHttpUrl().pathSegments.lastOrNull { it.isNotEmpty() }
-            ?: throw IOException("NovelBuddy: invalid novel URL")
+        val segments = url.toHttpUrl().pathSegments.filter { it.isNotEmpty() }
+        val last = segments.lastOrNull() ?: throw IOException("NovelBuddy: invalid novel URL")
+        val slug = if (segments.size == 2 && segments.first() == "titles") last.substringAfter('-') else last
         val apiUrl = apiBase.toHttpUrl().newBuilder().addPathSegments("titles/by-slug")
             .addPathSegment(slug).addQueryParameter("include", "details").build()
         val response = try {
@@ -207,8 +223,14 @@ open class NovelBuddy :
         }
     }
 
+    private fun JSONObject.slug(): String? = (opt("slug") as? String)?.takeIf { it.isNotBlank() }
+
+    // Browse, search and details must agree on the same relative library key.
+    private fun JSONObject.titlePath(): String? = slug()?.let { "/$it" }
+        ?: (opt("url") as? String)?.takeIf { it.startsWith("/titles/") }
+
     private fun itemToNovel(item: JSONObject) = Novel(
-        url = "/${item.getString("slug")}",
+        url = item.titlePath() ?: throw IOException("NovelBuddy: missing title address."),
         title = item.getString("name"),
         language = lang,
         thumbnailUrl = item.optString("cover").takeIf { it.isNotEmpty() },
@@ -228,5 +250,8 @@ open class NovelBuddy :
 
     companion object {
         private const val ANY = "Any"
+
+        /** Chapters can be added or removed between the two requests; a cut-off list misses far more. */
+        private const val MAX_COUNT_DRIFT = 20
     }
 }

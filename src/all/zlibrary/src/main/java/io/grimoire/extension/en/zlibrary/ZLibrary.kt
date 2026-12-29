@@ -35,8 +35,8 @@ class ZLibrary :
     override val name = "Z-Library"
     override val lang = Language.MULTI
 
-    // Some mirrors challenge with a 307 back to the same search URL. Stop
-    // OkHttp following it in a loop so fetch() can classify the original response.
+    // A self-redirect setting __diamwall is a browser challenge even on the
+    // first request. Let fetch() classify it before OkHttp can replay it.
     override val client = super.client.newBuilder().addNetworkInterceptor { chain ->
         val response = chain.proceed(chain.request())
         val url = response.request.url
@@ -239,7 +239,7 @@ class ZLibrary :
     // HTML <base> affects relative links, never the URL reached by OkHttp.
     private fun Document.responseUrl(): String = location().ifBlank { baseUri() }
 
-    private fun book(host: String, novel: Novel, onHomepage: (String) -> Unit): Document {
+    private fun book(host: String, novel: Novel, onHomepage: (String?) -> Unit): Document {
         val path = bookPath(host, novel.url) ?: throw ActionRequired("Invalid Z-Library book URL.")
         val (doc, redirectCode) = fetch("$host$path").use { response ->
             val page = Jsoup.parse(response.body!!.string(), response.request.url.toString())
@@ -266,7 +266,7 @@ class ZLibrary :
             if (isHomepageRedirect(requestedHost, final, isHomepage) &&
                 (redirectCode != null || !hasSessionCookie(host))
             ) {
-                onHomepage(if (redirectCode != null) detail else "")
+                onHomepage(if (redirectCode != null) detail else null)
             }
             throw ContentFailure(
                 "Book redirected away from $requestedHost ($detail). " +
@@ -278,17 +278,21 @@ class ZLibrary :
     }
 
     private suspend fun <T> withBookMirror(novel: Novel, operation: (String, Document) -> T): T {
-        var homepage: String? = null
+        var sawLoggedOutHomepage = false
+        var redirectDetail: String? = null
         try {
             return onMirror { host ->
                 val doc = book(host, novel) { detail ->
-                    if (homepage.isNullOrEmpty()) homepage = detail
+                    if (detail == null) sawLoggedOutHomepage = true
+                    else if (redirectDetail == null) redirectDetail = detail
                 }
                 operation(host, doc)
             }
         } catch (e: ContentFailure) {
-            if (homepage != null && e.mirrorLevel) {
-                val context = homepage?.takeIf { it.isNotEmpty() }?.let { " $it." }.orEmpty()
+            // A fallback can serve the homepage with HTTP 200 while only
+            // the active mirror has a session. Keep the mirror hint then.
+            if (e.mirrorLevel && (redirectDetail != null || (sawLoggedOutHomepage && !hasSessionCookie(baseUrl)))) {
+                val context = redirectDetail?.let { " $it." }.orEmpty()
                 throw ActionRequired("Sign in to Z-Library using the source browser.$context").apply {
                     e.suppressed.forEach(::addSuppressed)
                 }

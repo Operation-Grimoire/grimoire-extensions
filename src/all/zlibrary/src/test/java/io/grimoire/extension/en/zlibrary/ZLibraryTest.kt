@@ -29,9 +29,11 @@ import java.util.zip.ZipOutputStream
 class ZLibraryTest {
     private object Network : SourceHttpPlatform, SourceBrowserCookies {
         var cookieHeaderValue = "remix_userid=1; other_session=test"
+        var cookieHost: String? = null
         val expired = mutableListOf<Pair<HttpUrl, String>>()
         override val cookies = object : SourceCookieStore {
-            override fun cookieHeader(url: HttpUrl) = cookieHeaderValue
+            override fun cookieHeader(url: HttpUrl) =
+                if (cookieHost == null || cookieHost == url.host) cookieHeaderValue else ""
             override fun setCookie(url: HttpUrl, header: String) {
                 expired.add(url to header)
             }
@@ -199,7 +201,10 @@ class ZLibraryTest {
     }
 
     private fun Request.redirectedTo(target: String, body: String) =
-        reply(body).newBuilder().request(newBuilder().url(url.resolve(target)!!).build()).build()
+        reply(body).newBuilder()
+            .request(newBuilder().url(url.resolve(target)!!).build())
+            .priorResponse(reply("", 302).newBuilder().header("Location", target).body(null).build())
+            .build()
 
     @Test
     fun htmlBaseResolvesLinksWithoutChangingTheBookLocation() = runBlocking {
@@ -312,8 +317,31 @@ class ZLibraryTest {
     }
 
     @Test
-    fun everyMirrorRedirectingAwayReportsSignInOrMirrorHint() {
+    fun everyMirrorRedirectingHomeWithStaleCookiesPromptsSignIn() {
         respond { redirectedTo("/", "<h1>Welcome</h1>") }
+        val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertEquals("ActionRequired", error.javaClass.simpleName)
+        assertTrue(error.message!!.contains("HTTP 302: z-lib.gd redirected to z-lib.gd (/)"))
+        assertEquals(source.hosts.size, requests.size)
+    }
+
+    @Test
+    fun homepageWithoutRedirectKeepsMirrorHintWhenOnlyActiveHostHasCookies() {
+        Network.cookieHost = "z-lib.gd"
+        try {
+            respond { reply("<title>Z-Library – world's largest e-book library</title>") }
+            val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+            assertTrue(error.message!!.startsWith("Book redirected away from "))
+            assertTrue(error.message!!.contains("working mirror"))
+            assertEquals(source.hosts.size, requests.size)
+        } finally {
+            Network.cookieHost = null
+        }
+    }
+
+    @Test
+    fun everyMirrorRedirectingToParkedPageReportsMirrorHint() {
+        respond { redirectedTo("https://parked.test/", "<h1>Welcome</h1>") }
         val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
         assertTrue(error.message!!.startsWith("Book redirected away from "))
         assertTrue(error.message!!.contains("Sign in to Z-Library in the source browser"))
@@ -532,7 +560,15 @@ class ZLibraryTest {
         try {
             respond { redirectedTo("/", "<title>Z-Library – world's largest e-book library</title>") }
             val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
-            assertEquals("Sign in to Z-Library using the source browser.", error.message)
+            assertEquals(
+                "Sign in to Z-Library using the source browser. HTTP 302: z-lib.gd redirected to z-lib.gd (/).",
+                error.message,
+            )
+            assertEquals(source.hosts.size, requests.size)
+            requests.clear()
+            respond { reply("<title>Z-Library – world's largest e-book library</title>") }
+            val home = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+            assertEquals("Sign in to Z-Library using the source browser.", home.message)
             assertEquals(source.hosts.size, requests.size)
         } finally {
             Network.cookieHeaderValue = "remix_userid=1; other_session=test"

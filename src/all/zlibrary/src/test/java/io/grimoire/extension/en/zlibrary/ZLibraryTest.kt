@@ -1,5 +1,6 @@
 package io.grimoire.extension.en.zlibrary
 
+import com.sun.net.httpserver.HttpServer
 import io.grimoire.api.model.lang.Language
 import io.grimoire.api.model.novel.Novel
 import io.grimoire.api.model.pref.PrefValue
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.UnknownHostException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -27,9 +29,11 @@ import java.util.zip.ZipOutputStream
 class ZLibraryTest {
     private object Network : SourceHttpPlatform, SourceBrowserCookies {
         var cookieHeaderValue = "remix_userid=1; other_session=test"
+        var cookieHost: String? = null
         val expired = mutableListOf<Pair<HttpUrl, String>>()
         override val cookies = object : SourceCookieStore {
-            override fun cookieHeader(url: HttpUrl) = cookieHeaderValue
+            override fun cookieHeader(url: HttpUrl) =
+                if (cookieHost == null || cookieHost == url.host) cookieHeaderValue else ""
             override fun setCookie(url: HttpUrl, header: String) {
                 expired.add(url to header)
             }
@@ -37,8 +41,8 @@ class ZLibraryTest {
         }
         override val cookieJar = CookieJar.NO_COOKIES
         override val userAgent = "test"
-        lateinit var serve: (Request) -> Response
-        override val interceptors = listOf(Interceptor { serve(it.request()) })
+        lateinit var serve: (Interceptor.Chain) -> Response
+        override val interceptors = listOf(Interceptor { serve(it) })
     }
 
     private val requests = mutableListOf<Request>()
@@ -49,8 +53,8 @@ class ZLibraryTest {
 
     private fun respond(block: Request.() -> Response) {
         Network.serve = {
-            requests.add(it)
-            it.block()
+            requests.add(it.request())
+            it.request().block()
         }
     }
 
@@ -197,7 +201,103 @@ class ZLibraryTest {
     }
 
     private fun Request.redirectedTo(target: String, body: String) =
-        reply(body).newBuilder().request(newBuilder().url(url.resolve(target)!!).build()).build()
+        reply(body).newBuilder()
+            .request(newBuilder().url(url.resolve(target)!!).build())
+            .priorResponse(reply("", 302).newBuilder().header("Location", target).body(null).build())
+            .build()
+
+    @Test
+    fun htmlBaseResolvesLinksWithoutChangingTheBookLocation() = runBlocking {
+        val query = "Assassin's Apprentice"
+        respond {
+            when (url.encodedPath) {
+                "/s/Assassin's%20Apprentice" -> reply("""
+                    <base href="/">
+                    <z-bookcard href="book/7/title" extension="epub" title="$query"></z-bookcard>
+                """)
+                "/book/7/title" -> reply("""
+                    <base href="/">
+                    <h1>$query</h1><img class="cover" src="cover.jpg">
+                    <a download href="file.epub">Download</a>
+                """)
+                "/file.epub" -> file()
+                else -> error("Unexpected request: $url")
+            }
+        }
+        val hit = source.searchNovels(query, 1, emptyList()).single()
+        assertEquals("/book/7/title", hit.url)
+        val details = source.getNovelDetails(hit)
+        assertEquals(query, details.title)
+        assertEquals("${source.baseUrl}/cover.jpg", details.thumbnailUrl)
+        assertArrayEquals(archive, source.getEpub(details))
+        assertEquals("${source.baseUrl}/book/7/title", requests.last().header("Referer"))
+        assertEquals(4, requests.size)
+    }
+
+    private fun withLocalMirror(setup: HttpServer.() -> Unit, test: () -> Unit) {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.setup()
+        server.start()
+        val previous = Network.cookieHeaderValue
+        try {
+            source.setActiveHost("http://127.0.0.1:${server.address.port}")
+            Network.serve = { chain ->
+                val request = chain.request()
+                requests.add(request)
+                if (request.url.host != "127.0.0.1") throw UnknownHostException("offline")
+                chain.proceed(request)
+            }
+            test()
+        } finally {
+            Network.cookieHeaderValue = previous
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun homepageRedirectPromptsSignInEvenWithStaleCookies() = withLocalMirror({
+        createContext("/book/") { exchange ->
+            exchange.responseHeaders.add("Location", "/")
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        createContext("/") { exchange ->
+            val html = """<base href="/book/7/title"><h1>Welcome</h1>""".toByteArray()
+            exchange.sendResponseHeaders(200, html.size.toLong())
+            exchange.responseBody.use { it.write(html) }
+        }
+    }) {
+        for (cookies in listOf("", "remix_userid=7; remix_userkey=expired")) {
+            Network.cookieHeaderValue = cookies
+            val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+            assertEquals("ActionRequired", error.javaClass.simpleName)
+            val message = error.message.orEmpty()
+            assertTrue(message.contains("Sign in to Z-Library"), message)
+            assertTrue(message.contains("HTTP 302"), message)
+            assertTrue(message.contains("127.0.0.1 (/)"), message)
+            assertEquals(source.hosts.size, error.suppressed.size)
+        }
+    }
+
+    @Test
+    fun diamwallSearchRedirectStopsAtFirstResponse() {
+        val hits = java.util.concurrent.atomic.AtomicInteger()
+        withLocalMirror({
+            createContext("/s/") { exchange ->
+                hits.incrementAndGet()
+                exchange.responseHeaders.add("Location", exchange.requestURI.toString())
+                exchange.responseHeaders.add("Set-Cookie", "__diamwall=challenge; Path=/")
+                exchange.sendResponseHeaders(307, -1)
+                exchange.close()
+            }
+        }) {
+            val error = assertThrows(CloudflareException::class.java) {
+                runBlocking { source.searchNovels("Assassin's Apprentice", 1, emptyList()) }
+            }
+            assertEquals(requests.single().url.toString(), error.url)
+            assertEquals(1, hits.get())
+        }
+    }
 
     @Test
     fun homepageOrParkedMirrorFailsOverToAWorkingMirror() = runBlocking {
@@ -217,8 +317,31 @@ class ZLibraryTest {
     }
 
     @Test
-    fun everyMirrorRedirectingAwayReportsSignInOrMirrorHint() {
+    fun everyMirrorRedirectingHomeWithStaleCookiesPromptsSignIn() {
         respond { redirectedTo("/", "<h1>Welcome</h1>") }
+        val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
+        assertEquals("ActionRequired", error.javaClass.simpleName)
+        assertTrue(error.message!!.contains("HTTP 302: z-lib.gd redirected to z-lib.gd (/)"))
+        assertEquals(source.hosts.size, requests.size)
+    }
+
+    @Test
+    fun homepageWithoutRedirectKeepsMirrorHintWhenOnlyActiveHostHasCookies() {
+        Network.cookieHost = "z-lib.gd"
+        try {
+            respond { reply("<title>Z-Library – world's largest e-book library</title>") }
+            val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+            assertTrue(error.message!!.startsWith("Book redirected away from "))
+            assertTrue(error.message!!.contains("working mirror"))
+            assertEquals(source.hosts.size, requests.size)
+        } finally {
+            Network.cookieHost = null
+        }
+    }
+
+    @Test
+    fun everyMirrorRedirectingToParkedPageReportsMirrorHint() {
+        respond { redirectedTo("https://parked.test/", "<h1>Welcome</h1>") }
         val error = assertThrows(IOException::class.java) { runBlocking { source.getEpub(novel) } }
         assertTrue(error.message!!.startsWith("Book redirected away from "))
         assertTrue(error.message!!.contains("Sign in to Z-Library in the source browser"))
@@ -437,7 +560,15 @@ class ZLibraryTest {
         try {
             respond { redirectedTo("/", "<title>Z-Library – world's largest e-book library</title>") }
             val error = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
-            assertEquals("Sign in to Z-Library using the source browser.", error.message)
+            assertEquals(
+                "Sign in to Z-Library using the source browser. HTTP 302: z-lib.gd redirected to z-lib.gd (/).",
+                error.message,
+            )
+            assertEquals(source.hosts.size, requests.size)
+            requests.clear()
+            respond { reply("<title>Z-Library – world's largest e-book library</title>") }
+            val home = assertThrows(IOException::class.java) { runBlocking { source.getNovelDetails(novel) } }
+            assertEquals("Sign in to Z-Library using the source browser.", home.message)
             assertEquals(source.hosts.size, requests.size)
         } finally {
             Network.cookieHeaderValue = "remix_userid=1; other_session=test"

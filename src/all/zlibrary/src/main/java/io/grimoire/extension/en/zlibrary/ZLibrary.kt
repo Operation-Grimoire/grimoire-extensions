@@ -23,7 +23,7 @@ import org.jsoup.nodes.Document
     name = "Z-Library",
     lang = Language.MULTI,
     baseUrl = "https://z-lib.gd",
-    versionCode = 39,
+    versionCode = 40,
 )
 class ZLibrary :
     MirroredEpubSource(DEFAULT_MIRRORS),
@@ -34,6 +34,23 @@ class ZLibrary :
 
     override val name = "Z-Library"
     override val lang = Language.MULTI
+
+    // A self-redirect setting __diamwall is a browser challenge even on the
+    // first request. Let fetch() classify it before OkHttp can replay it.
+    override val client = super.client.newBuilder().addNetworkInterceptor { chain ->
+        val response = chain.proceed(chain.request())
+        val url = response.request.url
+        if (response.isRedirect && response.header("Location")?.let { url.resolve(it) } == url &&
+            response.headers("Set-Cookie").any { header ->
+                header.trimStart().startsWith("__diamwall=", ignoreCase = true) &&
+                    header.substringAfter('=').substringBefore(';').isNotEmpty()
+            }
+        ) {
+            response.newBuilder().removeHeader("Location").build()
+        } else {
+            response
+        }
+    }.build()
 
     // Enabled content languages. Empty = no filter. Z-Library's search ignores
     // any language parameter (verified), so this is applied client-side by
@@ -219,11 +236,18 @@ class ZLibrary :
         return segments.isEmpty() || (segments.size == 1 && segments[0].length == 2)
     }
 
-    private fun book(host: String, novel: Novel, onLoggedOutHomepage: () -> Unit = {}): Document {
+    // HTML <base> affects relative links, never the URL reached by OkHttp.
+    private fun Document.responseUrl(): String = location().ifBlank { baseUri() }
+
+    private fun book(host: String, novel: Novel, onHomepage: (String?) -> Unit): Document {
         val path = bookPath(host, novel.url) ?: throw ActionRequired("Invalid Z-Library book URL.")
-        val doc = page("$host$path")
+        val (doc, redirectCode) = fetch("$host$path").use { response ->
+            val page = Jsoup.parse(response.body!!.string(), response.request.url.toString())
+            page to response.priorResponse?.takeIf { it.isRedirect }?.code
+        }
         checkAccess(doc)
-        val final = doc.baseUri().toHttpUrlOrNull()
+        val location = doc.responseUrl()
+        val final = location.toHttpUrlOrNull()
         if (final != null && isLoginRedirect(final)) {
             throw ActionRequired("Sign in to Z-Library using the source browser.")
         }
@@ -231,14 +255,19 @@ class ZLibrary :
         // Any book page is accepted, including another host or a canonical edition
         // with a different ID. Anything else (the homepage, a parked or dead mirror)
         // is retried on the next mirror; the message is reported if all of them do so.
-        if (bookPath(host, doc.baseUri()) == null || isHomepage) {
+        if (bookPath(host, location) == null || isHomepage) {
             val requestedHost = host.toHttpUrlOrNull()?.host ?: host
-            if (isHomepageRedirect(requestedHost, final, isHomepage) && !hasSessionCookie(host)) {
-                onLoggedOutHomepage()
-            }
             val destinationHost = final?.host ?: host
             val destinationPath = final?.encodedPath ?: "/"
-            val detail = "$requestedHost redirected to $destinationHost ($destinationPath)"
+            val status = redirectCode?.let { "HTTP $it: " }.orEmpty()
+            val detail = "$status$requestedHost redirected to $destinationHost ($destinationPath)"
+            // A cookie can outlive the server session. A real redirect to the
+            // homepage still warrants a sign-in prompt if all mirrors fail.
+            if (isHomepageRedirect(requestedHost, final, isHomepage) &&
+                (redirectCode != null || !hasSessionCookie(host))
+            ) {
+                onHomepage(if (redirectCode != null) detail else null)
+            }
             throw ContentFailure(
                 "Book redirected away from $requestedHost ($detail). " +
                     "Sign in to Z-Library in the source browser or set a working mirror in Source Settings.",
@@ -248,16 +277,23 @@ class ZLibrary :
         return doc
     }
 
-    private suspend fun <T> withBookMirror(operation: (String, () -> Unit) -> T): T {
-        val sawLoggedOutHomepage = java.util.concurrent.atomic.AtomicBoolean(false)
+    private suspend fun <T> withBookMirror(novel: Novel, operation: (String, Document) -> T): T {
+        var sawLoggedOutHomepage = false
+        var redirectDetail: String? = null
         try {
-            return onMirror { host -> operation(host) { sawLoggedOutHomepage.set(true) } }
+            return onMirror { host ->
+                val doc = book(host, novel) { detail ->
+                    if (detail == null) sawLoggedOutHomepage = true
+                    else if (redirectDetail == null) redirectDetail = detail
+                }
+                operation(host, doc)
+            }
         } catch (e: ContentFailure) {
-            if (sawLoggedOutHomepage.get() && e.mirrorLevel &&
-                e.message.orEmpty().startsWith("Book redirected away from ") &&
-                !hasSessionCookie(baseUrl)
-            ) {
-                throw ActionRequired("Sign in to Z-Library using the source browser.").apply {
+            // A fallback can serve the homepage with HTTP 200 while only
+            // the active mirror has a session. Keep the mirror hint then.
+            if (e.mirrorLevel && (redirectDetail != null || (sawLoggedOutHomepage && !hasSessionCookie(baseUrl)))) {
+                val context = redirectDetail?.let { " $it." }.orEmpty()
+                throw ActionRequired("Sign in to Z-Library using the source browser.$context").apply {
                     e.suppressed.forEach(::addSuppressed)
                 }
             }
@@ -265,8 +301,7 @@ class ZLibrary :
         }
     }
 
-    override suspend fun getNovelDetails(novel: Novel): Novel = withBookMirror { host, onLoggedOutHomepage ->
-        val doc = book(host, novel, onLoggedOutHomepage)
+    override suspend fun getNovelDetails(novel: Novel): Novel = withBookMirror(novel) { host, doc ->
         val pageUrl = doc.baseUri()
         fun meta(prop: String) =
             doc.selectFirst("meta[property=og:$prop], meta[name=$prop]")
@@ -313,6 +348,7 @@ class ZLibrary :
 
     private fun checkAccess(doc: Document) {
         val text = doc.text().lowercase()
+        val location = doc.responseUrl().toHttpUrlOrNull()
         when {
             "download limit reached" in text || "daily limit reached" in text ||
                 "reached your daily download limit" in text || "daily download limit exceeded" in text ->
@@ -320,7 +356,7 @@ class ZLibrary :
             "please log in" in text || "sign in to download" in text || "authorization required" in text ||
                 (doc.selectFirst("form[action*=login] input[type=password]") != null && downloadLink(doc) == null) ->
                 throw ActionRequired("Sign in to Z-Library using the source browser.")
-            doc.baseUri().toHttpUrlOrNull()?.host?.startsWith("reader.") == true || "/read/" in doc.baseUri() ->
+            location?.host?.startsWith("reader.") == true || location?.encodedPath?.contains("/read/") == true ->
                 throw ActionRequired("Z-Library returned its online reader. Sign in or choose an EPUB edition.")
         }
     }
@@ -349,8 +385,8 @@ class ZLibrary :
         return resolve(doc.baseUri(), raw.trim().trim('\'', '"'))?.takeUnless { "/read/" in it || "reader." in it }
     }
 
-    override suspend fun getEpub(novel: Novel): ByteArray = withBookMirror { host, onLoggedOutHomepage ->
-        var doc = book(host, novel, onLoggedOutHomepage)
+    override suspend fun getEpub(novel: Novel): ByteArray = withBookMirror(novel) { _, book ->
+        var doc = book
         val format = doc.selectFirst(".property_file .property_value, [itemprop=bookFormat]")?.text()
         if (!format.isNullOrBlank() && !format.contains("epub", true)) {
             throw ActionRequired("EPUB unavailable. Choose an EPUB edition.")
@@ -364,7 +400,7 @@ class ZLibrary :
                     throw ContentFailure("No EPUB link. Sign in or choose an EPUB edition.")
                 }
             if (!visited.add(url)) throw ContentFailure("Repeated Z-Library download link.")
-            fetch(url, doc.baseUri()).use { response ->
+            fetch(url, doc.responseUrl()).use { response ->
                 if (response.code == 204) throw ActionRequired(
                     "No file returned (HTTP 204). Open the book in a browser to check download availability.",
                 )

@@ -10,7 +10,7 @@ permissions:
   packages: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_attempt == '1' && github.ref || format('{0}-{1}', github.event_name, github.run_id) }}
   cancel-in-progress: false
 
 jobs:

@@ -2,12 +2,14 @@ name: Publish lib/ to GitHub Packages
 
 # Publishes io.grimoire:extensions-lib. The contract mirrors
 # grimoire-extensions-api/publish.yml:
-#   - every push to main publishes <next>-SNAPSHOT for cross-repo dev
+#   - every push to main publishes <next>-SNAPSHOT for cross-repo dev, once
+#     jvm.yml passes on that commit (release.yml calls this)
 #   - a pushed lib-vX.Y.Z tag (or workflow_dispatch with a tag) publishes the
 #     immutable X.Y.Z release.
 on:
+  # Pushes to main come through release.yml, after jvm.yml passes on the commit.
+  workflow_call:
   push:
-    branches: [main]
     tags: ['lib-v*.*.*']
   workflow_dispatch:
     inputs:
@@ -18,6 +20,7 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write   # create & push the release tag
       packages: write   # publish to GitHub Packages

@@ -1,17 +1,14 @@
 name: JVM extension artifacts
 
 on:
-  push:
-    branches: [main]
+  # release.yml calls this on every push to main and releases only when it
+  # passes on the same commit.
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: read
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_attempt == '1' && github.ref || format('{0}-{1}', github.event_name, github.run_id) }}
-  cancel-in-progress: false
 
 jobs:
   jvm:

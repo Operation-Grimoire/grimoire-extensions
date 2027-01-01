@@ -1,18 +1,14 @@
 name: JVM extension artifacts
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
+  # release.yml calls this on every push to main and releases only when it
+  # passes on the same commit.
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
   packages: read
-
-concurrency:
-  group: jvm-artifacts-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 
 jobs:
   jvm:
